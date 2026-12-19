@@ -1,0 +1,6 @@
+{
+  "name": "MyStudy 360",
+  "description": "Adaptive study management system for planning syllabi, daily timetables, lectures, practice, tests, revision, and backlog recovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

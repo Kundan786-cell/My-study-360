@@ -1,0 +1,1312 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createInitialSeedState } from '../data/seedData';
+import type { StudyTask, StudyWorkspaceState } from '../types/study';
+import {
+  addTaskIdsToDailyPlan,
+  collectWorkspaceDocKeys,
+  createSyncSessionTracker,
+  DailyPlanRemovedLimitError,
+  dedupeStringList,
+  deleteCloudAccountDataCore,
+  deleteKey,
+  loadCloudWorkspaceCore,
+  MAX_DAILY_PLAN_REMOVED_TASK_IDS,
+  mergeConcurrentDailyPlan,
+  normalizeLoadedDoc,
+  normalizeTimestampValue,
+  planWorkspaceSyncOps,
+  removeTaskIdsFromDailyPlan,
+  SUBCOLLECTIONS,
+  syncWorkspaceToCloudCore,
+  validateAndNormalizeImportedWorkspace,
+  type SubcollectionName,
+  type SyncSentinels,
+  type SyncTransport,
+  type SyncWriteOp,
+} from './firebaseSyncCore';
+
+// ============================================================================
+// Rules-Faithful In-Memory Firestore Simulator (Mirrors firestore.rules)
+// ============================================================================
+
+class SimSentinel {
+  constructor(public readonly kind: 'serverTimestamp' | 'deleteField') {}
+}
+
+const SERVER_TIMESTAMP_SENTINEL = new SimSentinel('serverTimestamp');
+const DELETE_FIELD_SENTINEL = new SimSentinel('deleteField');
+
+const SIM_SENTINELS: SyncSentinels = {
+  serverTimestamp: () => SERVER_TIMESTAMP_SENTINEL,
+  deleteField: () => DELETE_FIELD_SENTINEL,
+};
+
+interface FakeTimestamp {
+  seconds: number;
+  nanoseconds: number;
+  toDate: () => Date;
+}
+
+function makeTimestamp(ms: number): FakeTimestamp {
+  const seconds = Math.floor(ms / 1000);
+  const nanoseconds = (ms % 1000) * 1_000_000;
+  return {
+    seconds,
+    nanoseconds,
+    toDate: () => new Date(ms),
+  };
+}
+
+function isFakeTimestamp(v: unknown): v is FakeTimestamp {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    typeof (v as FakeTimestamp).seconds === 'number' &&
+    typeof (v as FakeTimestamp).toDate === 'function'
+  );
+}
+
+function sameTimestamp(a: unknown, b: unknown): boolean {
+  if (!isFakeTimestamp(a) || !isFakeTimestamp(b)) return false;
+  return a.seconds === b.seconds && a.nanoseconds === b.nanoseconds;
+}
+
+function clonePlain<T>(v: T): T {
+  if (v === null || typeof v !== 'object') return v;
+  if (isFakeTimestamp(v)) return makeTimestamp(v.toDate().getTime()) as unknown as T;
+  if (Array.isArray(v)) return v.map((x) => clonePlain(x)) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    out[k] = clonePlain(val);
+  }
+  return out as T;
+}
+
+const VALID_ID_RE = /^[a-zA-Z0-9_-]+$/;
+function isValidId(id: string): boolean {
+  return typeof id === 'string' && id.length >= 1 && id.length <= 128 && VALID_ID_RE.test(id);
+}
+
+function hasAll(data: Record<string, unknown>, req: string[]): boolean {
+  return req.every((k) => k in data);
+}
+
+function hasOnly(data: Record<string, unknown>, allowed: string[]): boolean {
+  const set = new Set(allowed);
+  return Object.keys(data).every((k) => set.has(k));
+}
+
+function affectedKeysOnly(
+  existing: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  allowed: string[]
+): boolean {
+  const allowSet = new Set(allowed);
+  const keys = new Set([...Object.keys(existing), ...Object.keys(incoming)]);
+  for (const k of keys) {
+    const inPrev = k in existing;
+    const inNext = k in incoming;
+    if (inPrev !== inNext || JSON.stringify(existing[k]) !== JSON.stringify(incoming[k])) {
+      if (!allowSet.has(k)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+interface SimAuth {
+  uid: string;
+  emailVerified: boolean;
+}
+
+class RulesEnforcingFirestoreSim {
+  public docs = new Map<string, Record<string, unknown>>();
+  public clockMs = Date.UTC(2026, 10, 30, 5, 0, 0);
+  public online = true;
+  public currentAuth: SimAuth | null = { uid: 'user_alice', emailVerified: true };
+
+  advanceClock(ms = 1000): number {
+    this.clockMs += ms;
+    return this.clockMs;
+  }
+
+  private assertOnline() {
+    if (!this.online) {
+      throw new Error('Failed to get/write document because the client is offline.');
+    }
+  }
+
+  private assertVerifiedOwner(pathUserId: string) {
+    if (!this.currentAuth) {
+      throw new Error('PERMISSION_DENIED: Unauthenticated request.');
+    }
+    if (this.currentAuth.uid !== pathUserId) {
+      throw new Error(
+        `PERMISSION_DENIED: Cross-user access denied (auth=${this.currentAuth.uid}, path=${pathUserId}).`
+      );
+    }
+    if (!this.currentAuth.emailVerified) {
+      throw new Error('PERMISSION_DENIED: Verified email required.');
+    }
+  }
+
+  private resolveSentinels(
+    data: Record<string, unknown>,
+    requestTime: FakeTimestamp,
+    base?: Record<string, unknown>
+  ): Record<string, unknown> {
+    const target: Record<string, unknown> = base ? clonePlain(base) : {};
+    for (const [k, v] of Object.entries(data)) {
+      if (v === undefined) {
+        throw new Error(`Firestore Invalid Data: field "${k}" is undefined.`);
+      }
+      if (v instanceof SimSentinel && v.kind === 'serverTimestamp') {
+        target[k] = requestTime;
+      } else if (v instanceof SimSentinel && v.kind === 'deleteField') {
+        delete target[k];
+      } else {
+        target[k] = clonePlain(v);
+      }
+    }
+    return target;
+  }
+
+  private validateIncoming(
+    col: SubcollectionName | 'users',
+    userId: string,
+    docId: string,
+    incoming: Record<string, unknown>,
+    existing: Record<string, unknown> | undefined,
+    requestTime: FakeTimestamp
+  ) {
+    if (!isValidId(userId) || !isValidId(docId)) {
+      throw new Error(`PERMISSION_DENIED: Invalid ID in path (${userId}/${docId}).`);
+    }
+    if (incoming.userId !== userId || incoming.userId !== this.currentAuth?.uid) {
+      throw new Error(`PERMISSION_DENIED: userId mismatch on ${col}/${docId}.`);
+    }
+
+    if (col === 'users') {
+      const req = [
+        'userId',
+        'displayName',
+        'dailyAvailableMinutes',
+        'preferredLanguage',
+        'theme',
+        'createdAt',
+        'updatedAt',
+      ];
+      const allowed = [
+        ...req,
+        'educationLevel',
+        'board',
+        'country',
+        'timezone',
+        'preferredStudyDays',
+        'defaultBreakDays',
+        'activePlannerId',
+        'chapterWeights',
+        'revisionIntervals',
+        'notificationPrefs',
+      ];
+      if (!hasAll(incoming, req) || !hasOnly(incoming, allowed)) {
+        throw new Error(`PERMISSION_DENIED: UserProfile invalid keys.`);
+      }
+      if (!isFakeTimestamp(incoming.createdAt) || !isFakeTimestamp(incoming.updatedAt)) {
+        throw new Error(`PERMISSION_DENIED: UserProfile timestamps invalid.`);
+      }
+      if (!existing) {
+        if (!sameTimestamp(incoming.createdAt, requestTime) || !sameTimestamp(incoming.updatedAt, requestTime)) {
+          throw new Error(`PERMISSION_DENIED: UserProfile create timestamps must equal request.time.`);
+        }
+      } else {
+        if (!sameTimestamp(incoming.createdAt, existing.createdAt)) {
+          throw new Error(`PERMISSION_DENIED: UserProfile.createdAt is immutable.`);
+        }
+        if (!sameTimestamp(incoming.updatedAt, requestTime)) {
+          throw new Error(`PERMISSION_DENIED: UserProfile.updatedAt must equal request.time.`);
+        }
+        const mutable = allowed.filter((k) => k !== 'userId' && k !== 'createdAt');
+        if (!affectedKeysOnly(existing, incoming, mutable)) {
+          throw new Error(`PERMISSION_DENIED: UserProfile affectedKeys violation.`);
+        }
+      }
+      return;
+    }
+
+    if (incoming.id !== docId) {
+      throw new Error(`PERMISSION_DENIED: ${col}/${docId} id mismatch.`);
+    }
+
+    if (col === 'taskHistory') {
+      if (existing) {
+        throw new Error(`PERMISSION_DENIED: taskHistory is append-only (update forbidden).`);
+      }
+      const req = ['id', 'userId', 'plannerId', 'taskId', 'action', 'toStatus', 'createdAt'];
+      const allowed = [...req, 'taskTitle', 'fromStatus', 'reason', 'timestamp'];
+      if (!hasAll(incoming, req) || !hasOnly(incoming, allowed)) {
+        throw new Error(`PERMISSION_DENIED: taskHistory invalid keys.`);
+      }
+      if (!sameTimestamp(incoming.createdAt, requestTime)) {
+        throw new Error(`PERMISSION_DENIED: taskHistory.createdAt must equal request.time.`);
+      }
+      return;
+    }
+
+    if (col === 'customExamNotices') {
+      if (existing) {
+        throw new Error(`PERMISSION_DENIED: customExamNotices is immutable (update forbidden).`);
+      }
+      const req = ['id', 'userId', 'title', 'examName', 'category', 'isOfficial', 'createdAt'];
+      const allowed = [
+        ...req,
+        'source',
+        'publicationDate',
+        'lastVerifiedDate',
+        'sourceUrl',
+        'summary',
+      ];
+      if (!hasAll(incoming, req) || !hasOnly(incoming, allowed)) {
+        throw new Error(`PERMISSION_DENIED: customExamNotices invalid keys.`);
+      }
+      if (incoming.isOfficial !== false) {
+        throw new Error(`PERMISSION_DENIED: customExamNotices.isOfficial must be false.`);
+      }
+      if (!sameTimestamp(incoming.createdAt, requestTime)) {
+        throw new Error(`PERMISSION_DENIED: customExamNotices.createdAt must equal request.time.`);
+      }
+      return;
+    }
+
+    const schemaMap: Record<
+      Exclude<SubcollectionName, 'taskHistory' | 'customExamNotices'>,
+      { req: string[]; allowed: string[]; updateAllowed: string[] }
+    > = {
+      planners: {
+        req: ['id', 'userId', 'name', 'status', 'isPrimary', 'schedulingMode', 'dailyCapacityMinutes', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'name', 'description', 'status', 'isPrimary', 'schedulingMode', 'dailyCapacityMinutes', 'studyDays', 'holidays', 'lastGeneratedAt', 'createdAt', 'updatedAt'],
+        updateAllowed: ['name', 'description', 'status', 'isPrimary', 'schedulingMode', 'dailyCapacityMinutes', 'studyDays', 'holidays', 'lastGeneratedAt', 'updatedAt'],
+      },
+      examProfiles: {
+        req: ['id', 'userId', 'plannerId', 'name', 'category', 'targetDate', 'priority', 'status', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'name', 'category', 'examType', 'targetDate', 'targetYear', 'priority', 'targetScore', 'status', 'createdAt', 'updatedAt'],
+        updateAllowed: ['plannerId', 'name', 'category', 'examType', 'targetDate', 'targetYear', 'priority', 'targetScore', 'status', 'updatedAt'],
+      },
+      subjects: {
+        req: ['id', 'userId', 'plannerId', 'name', 'category', 'priority', 'estimatedHours', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'name', 'category', 'examProfileIds', 'priority', 'targetCompletionDate', 'estimatedHours', 'color', 'notes', 'createdAt', 'updatedAt'],
+        updateAllowed: ['plannerId', 'name', 'category', 'examProfileIds', 'priority', 'targetCompletionDate', 'estimatedHours', 'color', 'notes', 'updatedAt'],
+      },
+      chapters: {
+        req: ['id', 'userId', 'plannerId', 'subjectId', 'title', 'status', 'difficulty', 'priority', 'estimatedHours', 'progress', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'subjectId', 'title', 'status', 'difficulty', 'priority', 'estimatedHours', 'prerequisiteIds', 'subtopics', 'progress', 'applicableComponents', 'createdAt', 'updatedAt'],
+        updateAllowed: ['plannerId', 'subjectId', 'title', 'status', 'difficulty', 'priority', 'estimatedHours', 'prerequisiteIds', 'subtopics', 'progress', 'applicableComponents', 'updatedAt'],
+      },
+      lectures: {
+        req: ['id', 'userId', 'plannerId', 'subjectId', 'chapterId', 'title', 'durationMinutes', 'playbackSpeed', 'notesMinutes', 'status', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'subjectId', 'chapterId', 'title', 'teacherName', 'url', 'durationMinutes', 'playbackSpeed', 'notesMinutes', 'watchedMinutes', 'resumePositionMinutes', 'scheduledDate', 'priority', 'status', 'createdAt', 'updatedAt'],
+        updateAllowed: ['plannerId', 'subjectId', 'chapterId', 'title', 'teacherName', 'url', 'durationMinutes', 'playbackSpeed', 'notesMinutes', 'watchedMinutes', 'resumePositionMinutes', 'scheduledDate', 'priority', 'status', 'updatedAt'],
+      },
+      tasks: {
+        req: ['id', 'userId', 'plannerId', 'date', 'taskType', 'title', 'estimatedMinutes', 'priority', 'sequence', 'status', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'subjectId', 'chapterId', 'lectureId', 'date', 'originalDate', 'taskType', 'title', 'estimatedMinutes', 'actualMinutes', 'priority', 'sequence', 'status', 'skipReason', 'isFixed', 'isManual', 'createdAt', 'updatedAt'],
+        updateAllowed: ['plannerId', 'subjectId', 'chapterId', 'lectureId', 'date', 'originalDate', 'taskType', 'title', 'estimatedMinutes', 'actualMinutes', 'priority', 'sequence', 'status', 'skipReason', 'isFixed', 'isManual', 'updatedAt'],
+      },
+      dailyPlans: {
+        req: ['id', 'userId', 'plannerId', 'date', 'capacityMinutes', 'taskIds', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'date', 'capacityMinutes', 'taskIds', 'removedTaskIds', 'isLocked', 'createdAt', 'updatedAt'],
+        updateAllowed: ['capacityMinutes', 'taskIds', 'removedTaskIds', 'isLocked', 'updatedAt'],
+      },
+      practiceRecords: {
+        req: ['id', 'userId', 'plannerId', 'subjectId', 'chapterId', 'title', 'practiceType', 'totalQuestions', 'status', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'subjectId', 'chapterId', 'title', 'practiceType', 'totalQuestions', 'attemptedQuestions', 'correctAnswers', 'incorrectAnswers', 'skippedQuestions', 'difficulty', 'resourceLink', 'completionDate', 'status', 'createdAt', 'updatedAt'],
+        updateAllowed: ['plannerId', 'subjectId', 'chapterId', 'title', 'practiceType', 'totalQuestions', 'attemptedQuestions', 'correctAnswers', 'incorrectAnswers', 'skippedQuestions', 'difficulty', 'resourceLink', 'completionDate', 'status', 'updatedAt'],
+      },
+      tests: {
+        req: ['id', 'userId', 'plannerId', 'title', 'testDate', 'durationMinutes', 'maxMarks', 'status', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'examProfileId', 'title', 'subjectIds', 'chapterIds', 'testDate', 'durationMinutes', 'maxMarks', 'obtainedMarks', 'correctCount', 'incorrectCount', 'unattemptedCount', 'analysisNotes', 'retestDate', 'status', 'auditHistory', 'createdAt', 'updatedAt'],
+        updateAllowed: ['plannerId', 'examProfileId', 'title', 'subjectIds', 'chapterIds', 'testDate', 'durationMinutes', 'maxMarks', 'obtainedMarks', 'correctCount', 'incorrectCount', 'unattemptedCount', 'analysisNotes', 'retestDate', 'status', 'auditHistory', 'updatedAt'],
+      },
+      revisionRecords: {
+        req: ['id', 'userId', 'plannerId', 'subjectId', 'chapterId', 'cycleNumber', 'intervalDays', 'dueDate', 'status', 'createdAt', 'updatedAt'],
+        allowed: ['id', 'userId', 'plannerId', 'subjectId', 'chapterId', 'topicTitle', 'cycleNumber', 'intervalDays', 'dueDate', 'completedDate', 'status', 'notes', 'createdAt', 'updatedAt'],
+        updateAllowed: ['topicTitle', 'cycleNumber', 'intervalDays', 'dueDate', 'completedDate', 'status', 'notes', 'updatedAt'],
+      },
+    };
+
+    const spec = schemaMap[col];
+    if (!hasAll(incoming, spec.req) || !hasOnly(incoming, spec.allowed)) {
+      throw new Error(`PERMISSION_DENIED: ${col}/${docId} invalid keys.`);
+    }
+    if (col === 'tasks' && 'isManual' in incoming && typeof incoming.isManual !== 'boolean') {
+      throw new Error(`PERMISSION_DENIED: StudyTask.isManual must be boolean.`);
+    }
+    if (col === 'dailyPlans') {
+      if (
+        !Array.isArray(incoming.taskIds) ||
+        incoming.taskIds.length > 100 ||
+        !incoming.taskIds.every((id) => typeof id === 'string' && id.length <= 128)
+      ) {
+        throw new Error(`PERMISSION_DENIED: DailyPlan.taskIds invalid or exceeds 100.`);
+      }
+      if (
+        'removedTaskIds' in incoming &&
+        (!Array.isArray(incoming.removedTaskIds) ||
+          incoming.removedTaskIds.length > 1000 ||
+          !incoming.removedTaskIds.every((id) => typeof id === 'string' && id.length <= 128))
+      ) {
+        throw new Error(`PERMISSION_DENIED: DailyPlan.removedTaskIds invalid or exceeds 1000.`);
+      }
+    }
+    if (!isFakeTimestamp(incoming.createdAt) || !isFakeTimestamp(incoming.updatedAt)) {
+      throw new Error(`PERMISSION_DENIED: ${col}/${docId} timestamps invalid.`);
+    }
+
+    if (!existing) {
+      if (!sameTimestamp(incoming.createdAt, requestTime) || !sameTimestamp(incoming.updatedAt, requestTime)) {
+        throw new Error(`PERMISSION_DENIED: ${col}/${docId} create timestamps must equal request.time.`);
+      }
+    } else {
+      if (!sameTimestamp(incoming.createdAt, existing.createdAt)) {
+        throw new Error(`PERMISSION_DENIED: ${col}/${docId} createdAt cannot change on update.`);
+      }
+      if (!sameTimestamp(incoming.updatedAt, requestTime)) {
+        throw new Error(`PERMISSION_DENIED: ${col}/${docId} updatedAt must equal request.time.`);
+      }
+      if (!affectedKeysOnly(existing, incoming, spec.updateAllowed)) {
+        throw new Error(`PERMISSION_DENIED: ${col}/${docId} affectedKeys violation.`);
+      }
+    }
+  }
+
+  createTransport(): SyncTransport {
+    return {
+      isOnline: () => this.online,
+      getProfileExists: async (uid: string) => {
+        this.assertOnline();
+        if (!this.currentAuth || this.currentAuth.uid !== uid) {
+          throw new Error('PERMISSION_DENIED: Cannot read another user profile.');
+        }
+        return this.docs.has(`users/${uid}`);
+      },
+      getProfileData: async (uid: string) => {
+        this.assertOnline();
+        if (!this.currentAuth || this.currentAuth.uid !== uid) {
+          throw new Error('PERMISSION_DENIED: Cannot read another user profile.');
+        }
+        const doc = this.docs.get(`users/${uid}`);
+        return doc ? clonePlain(doc) : null;
+      },
+      getDocData: async (path: string) => {
+        this.assertOnline();
+        const parts = path.split('/');
+        const pathUserId = parts[1];
+        if (!this.currentAuth || this.currentAuth.uid !== pathUserId) {
+          throw new Error(`PERMISSION_DENIED: Cannot read ${path} for another user.`);
+        }
+        const doc = this.docs.get(path);
+        return doc ? clonePlain(doc) : null;
+      },
+      listSubcollectionDocs: async (uid: string, col: SubcollectionName) => {
+        this.assertOnline();
+        if (!this.currentAuth || this.currentAuth.uid !== uid) {
+          throw new Error(`PERMISSION_DENIED: Cannot list ${col} for another user.`);
+        }
+        const prefix = `users/${uid}/${col}/`;
+        const out: Array<{ id: string; data: Record<string, unknown> }> = [];
+        for (const [path, data] of this.docs.entries()) {
+          if (path.startsWith(prefix)) {
+            if (data.userId !== this.currentAuth.uid) {
+              throw new Error(`PERMISSION_DENIED: list query resource.data.userId mismatch.`);
+            }
+            out.push({ id: path.slice(prefix.length), data: clonePlain(data) });
+          }
+        }
+        return out;
+      },
+      commitOps: async (ops: SyncWriteOp[]) => {
+        this.assertOnline();
+        const requestTime = makeTimestamp(this.advanceClock(1000));
+        const staged = new Map<string, Record<string, unknown> | null>();
+
+        for (const op of ops) {
+          const parts = op.path.split('/');
+          const pathUserId = parts[1];
+          const docId = op.col === 'users' ? pathUserId : parts[3];
+          this.assertVerifiedOwner(pathUserId);
+
+          const existing = this.docs.get(op.path);
+          if (op.kind === 'delete') {
+            if (!isValidId(docId)) {
+              throw new Error(`PERMISSION_DENIED: Invalid delete path ${op.path}`);
+            }
+            staged.set(op.path, null);
+          } else if (op.kind === 'update') {
+            if (!existing) {
+              throw new Error(`NOT_FOUND: Cannot update non-existent doc ${op.path}`);
+            }
+            const nextDoc = this.resolveSentinels(op.data, requestTime, existing);
+            this.validateIncoming(op.col, pathUserId, docId, nextDoc, existing, requestTime);
+            staged.set(op.path, nextDoc);
+          } else {
+            // set() overwrites (so if doc already existed, Firestore treats it as update!)
+            const nextDoc = this.resolveSentinels(op.data, requestTime);
+            this.validateIncoming(op.col, pathUserId, docId, nextDoc, existing, requestTime);
+            staged.set(op.path, nextDoc);
+          }
+        }
+
+        for (const [path, val] of staged.entries()) {
+          if (val === null) {
+            this.docs.delete(path);
+          } else {
+            this.docs.set(path, val);
+          }
+        }
+      },
+      deleteDocDirect: async (path: string) => {
+        this.assertOnline();
+        const parts = path.split('/');
+        this.assertVerifiedOwner(parts[1]);
+        this.docs.delete(path);
+      },
+    };
+  }
+}
+
+function buildFullTestWorkspace(uid: string): StudyWorkspaceState {
+  const base = createInitialSeedState(uid);
+  const manualTask: StudyTask = {
+    id: 'task_manual_custom_1',
+    userId: uid,
+    plannerId: base.planners[0].id,
+    subjectId: base.subjects[0].id,
+    chapterId: base.chapters[0].id,
+    date: base.tasks[0].date,
+    originalDate: base.tasks[0].date,
+    taskType: 'custom',
+    title: 'Manual Formula Flashcard Drill',
+    estimatedMinutes: 35,
+    actualMinutes: 0,
+    priority: 'high',
+    sequence: 99,
+    status: 'pending',
+    isFixed: true,
+    isManual: true,
+    createdAt: base.tasks[0].date,
+    updatedAt: base.tasks[0].date,
+  };
+  return {
+    ...base,
+    tasks: [...base.tasks, manualTask],
+    customExamNotices: [
+      {
+        id: 'notice_custom_1',
+        userId: uid,
+        title: 'JEE Session 2 Form Window Reminder',
+        examName: 'JEE Main',
+        category: 'Registration',
+        source: 'Personal Note',
+        publicationDate: base.tasks[0].date,
+        lastVerifiedDate: base.tasks[0].date,
+        sourceUrl: 'https://jeemain.nta.nic.in',
+        summary: 'Check photo & Aadhaar details before submission.',
+        isOfficial: false,
+        createdAt: base.tasks[0].date,
+      },
+    ],
+  };
+}
+
+// ============================================================================
+// 16 Comprehensive Task 0.2A Test Scenarios
+// ============================================================================
+
+test('Scenarios 1-5: initial, 2nd, and 3rd syncs preserve createdAt and advance updatedAt under rules', async () => {
+  const sim = new RulesEnforcingFirestoreSim();
+  const transport = sim.createTransport();
+  const tracker = createSyncSessionTracker();
+  const uid = 'user_alice';
+  const state = buildFullTestWorkspace(uid);
+
+  // 1. Initial sync
+  const res1 = await syncWorkspaceToCloudCore(uid, state, transport, tracker, SIM_SENTINELS);
+  assert.ok(res1.writtenCount > 10);
+
+  const profileAfter1 = sim.docs.get(`users/${uid}`)!;
+  const taskAfter1 = sim.docs.get(`users/${uid}/tasks/task_today_1`)!;
+  const createdProfileTs = profileAfter1.createdAt as FakeTimestamp;
+  const createdTaskTs = taskAfter1.createdAt as FakeTimestamp;
+  const updatedTaskTs1 = taskAfter1.updatedAt as FakeTimestamp;
+  assert.ok(sameTimestamp(createdTaskTs, updatedTaskTs1));
+
+  // 2. Second sync (with local edit)
+  const editedState: StudyWorkspaceState = {
+    ...state,
+    tasks: state.tasks.map((t) =>
+      t.id === 'task_today_1' ? { ...t, status: 'completed', actualMinutes: 60 } : t
+    ),
+  };
+  const res2 = await syncWorkspaceToCloudCore(uid, editedState, transport, tracker, SIM_SENTINELS);
+  assert.ok(res2.writtenCount > 0);
+
+  const taskAfter2 = sim.docs.get(`users/${uid}/tasks/task_today_1`)!;
+  assert.ok(sameTimestamp(taskAfter2.createdAt, createdTaskTs), 'createdAt must stay unchanged on 2nd sync');
+  assert.ok(
+    (taskAfter2.updatedAt as FakeTimestamp).toDate().getTime() > updatedTaskTs1.toDate().getTime(),
+    'updatedAt must advance on 2nd sync'
+  );
+  assert.equal(taskAfter2.status, 'completed');
+
+  // 3. Third sync (even starting from a fresh tracker without in-memory cache!)
+  const freshTracker = createSyncSessionTracker();
+  const res3 = await syncWorkspaceToCloudCore(uid, editedState, transport, freshTracker, SIM_SENTINELS);
+  assert.ok(res3.writtenCount > 0);
+
+  const profileAfter3 = sim.docs.get(`users/${uid}`)!;
+  const taskAfter3 = sim.docs.get(`users/${uid}/tasks/task_today_1`)!;
+  assert.ok(sameTimestamp(profileAfter3.createdAt, createdProfileTs), 'profile createdAt unchanged on 3rd sync');
+  assert.ok(sameTimestamp(taskAfter3.createdAt, createdTaskTs), 'task createdAt unchanged on 3rd sync');
+  assert.ok(
+    (taskAfter3.updatedAt as FakeTimestamp).toDate().getTime() >
+      (taskAfter2.updatedAt as FakeTimestamp).toDate().getTime(),
+    'updatedAt must advance on 3rd sync'
+  );
+});
+
+test('Scenarios 6-10: all 13 collections, isManual, customExamNotices, dailyPlans, and taskHistory sync and load cleanly', async () => {
+  const sim = new RulesEnforcingFirestoreSim();
+  const transport = sim.createTransport();
+  const tracker = createSyncSessionTracker();
+  const uid = 'user_alice';
+  const state = buildFullTestWorkspace(uid);
+
+  await syncWorkspaceToCloudCore(uid, state, transport, tracker, SIM_SENTINELS);
+
+  // Verify all 13 collections exist in Firestore
+  assert.ok(sim.docs.has(`users/${uid}`));
+  for (const col of SUBCOLLECTIONS) {
+    const found = Array.from(sim.docs.keys()).some((k) => k.startsWith(`users/${uid}/${col}/`));
+    assert.ok(found, `Expected documents in collection ${col}`);
+  }
+
+  // Load back from cloud into fresh tracker
+  const reloadTracker = createSyncSessionTracker();
+  const loaded = await loadCloudWorkspaceCore(uid, transport, reloadTracker);
+  assert.ok(loaded);
+  assert.equal(loaded.profile?.userId, uid);
+  assert.equal(loaded.planners?.length, state.planners.length);
+  assert.equal(loaded.examProfiles?.length, state.examProfiles.length);
+  assert.equal(loaded.subjects?.length, state.subjects.length);
+  assert.equal(loaded.chapters?.length, state.chapters.length);
+  assert.equal(loaded.lectures?.length, state.lectures.length);
+  assert.equal(loaded.tasks?.length, state.tasks.length);
+  assert.equal(loaded.dailyPlans?.length, state.dailyPlans.length);
+  assert.equal(loaded.practiceRecords?.length, state.practiceRecords.length);
+  assert.equal(loaded.tests?.length, state.tests.length);
+  assert.equal(loaded.revisionRecords?.length, state.revisionRecords.length);
+  assert.equal(loaded.taskHistory?.length, state.taskHistory.length);
+  assert.equal(loaded.customExamNotices?.length, state.customExamNotices.length);
+
+  // Verify StudyTask.isManual preservation (both true and false)
+  const loadedManual = loaded.tasks?.find((t) => t.id === 'task_manual_custom_1');
+  const loadedAuto = loaded.tasks?.find((t) => t.id === 'task_today_1');
+  assert.equal(loadedManual?.isManual, true);
+  assert.equal(loadedAuto?.isManual, false);
+
+  // Verify DailyPlan, TaskHistoryEntry (with taskTitle), and CustomExamNotice (with summary & isOfficial=false)
+  assert.equal(loaded.dailyPlans?.[0].taskIds.length, 4);
+  assert.equal(loaded.taskHistory?.[0].taskTitle, state.taskHistory[0].taskTitle);
+  assert.equal(loaded.customExamNotices?.[0].summary, state.customExamNotices[0].summary);
+  assert.equal(loaded.customExamNotices?.[0].isOfficial, false);
+
+  // Verify 2nd sync after reload updates dailyPlans and skips immutable taskHistory/customExamNotices
+  const updatedState: StudyWorkspaceState = {
+    ...state,
+    dailyPlans: state.dailyPlans.map((d) => ({ ...d, capacityMinutes: 360 })),
+  };
+  await syncWorkspaceToCloudCore(uid, updatedState, transport, reloadTracker, SIM_SENTINELS);
+  assert.equal(sim.docs.get(`users/${uid}/dailyPlans/${state.dailyPlans[0].id}`)?.capacityMinutes, 360);
+});
+
+test('Scenarios 11-12: local deletion propagates to Firestore and deleted items never resurrect on reload', async () => {
+  const sim = new RulesEnforcingFirestoreSim();
+  const transport = sim.createTransport();
+  const tracker = createSyncSessionTracker();
+  const uid = 'user_alice';
+  const state = buildFullTestWorkspace(uid);
+
+  await syncWorkspaceToCloudCore(uid, state, transport, tracker, SIM_SENTINELS);
+  assert.ok(sim.docs.has(`users/${uid}/tasks/task_today_2`));
+  assert.ok(sim.docs.has(`users/${uid}/customExamNotices/notice_custom_1`));
+  assert.ok(sim.docs.has(`users/${uid}/revisionRecords/rev_1`));
+
+  // Delete task, custom notice, and revision record locally
+  const afterDelete: StudyWorkspaceState = {
+    ...state,
+    tasks: state.tasks.filter((t) => t.id !== 'task_today_2'),
+    customExamNotices: state.customExamNotices.filter((n) => n.id !== 'notice_custom_1'),
+    revisionRecords: state.revisionRecords.filter((r) => r.id !== 'rev_1'),
+  };
+
+  const res = await syncWorkspaceToCloudCore(uid, afterDelete, transport, tracker, SIM_SENTINELS);
+  assert.equal(res.deletedCount, 3);
+  assert.equal(sim.docs.has(`users/${uid}/tasks/task_today_2`), false);
+  assert.equal(sim.docs.has(`users/${uid}/customExamNotices/notice_custom_1`), false);
+  assert.equal(sim.docs.has(`users/${uid}/revisionRecords/rev_1`), false);
+
+  // Reload from cloud -> deleted items stay gone
+  const reloadTracker = createSyncSessionTracker();
+  const reloaded = await loadCloudWorkspaceCore(uid, transport, reloadTracker);
+  assert.equal(reloaded?.tasks?.some((t) => t.id === 'task_today_2'), false);
+  assert.equal(reloaded?.customExamNotices?.some((n) => n.id === 'notice_custom_1'), false);
+  assert.equal(reloaded?.revisionRecords?.some((r) => r.id === 'rev_1'), false);
+});
+
+test('Scenarios 13-14: offline failure preserves local edits & queued deletions, and reconnection flushes without duplicates', async () => {
+  const sim = new RulesEnforcingFirestoreSim();
+  const transport = sim.createTransport();
+  const tracker = createSyncSessionTracker();
+  const uid = 'user_alice';
+  const state = buildFullTestWorkspace(uid);
+
+  // Initial online sync
+  await syncWorkspaceToCloudCore(uid, state, transport, tracker, SIM_SENTINELS);
+
+  // Go offline, delete task_today_2, add task_offline_new, and queue tombstone
+  sim.online = false;
+  const offlineState: StudyWorkspaceState = {
+    ...state,
+    tasks: [
+      ...state.tasks.filter((t) => t.id !== 'task_today_2'),
+      {
+        id: 'task_offline_new',
+        userId: uid,
+        plannerId: state.planners[0].id,
+        date: state.tasks[0].date,
+        originalDate: state.tasks[0].date,
+        taskType: 'custom',
+        title: 'Offline Created Revision Block',
+        estimatedMinutes: 40,
+        actualMinutes: 0,
+        priority: 'medium',
+        sequence: 50,
+        status: 'pending',
+        isFixed: false,
+        isManual: true,
+        createdAt: state.tasks[0].date,
+        updatedAt: state.tasks[0].date,
+      },
+    ],
+  };
+
+  // Record tombstone as StudyContext does
+  let pending = tracker.pendingDeletesByUid.get(uid);
+  if (!pending) {
+    pending = new Set();
+    tracker.pendingDeletesByUid.set(uid, pending);
+  }
+  pending.add(deleteKey('tasks', 'task_today_2'));
+
+  await assert.rejects(
+    () => syncWorkspaceToCloudCore(uid, offlineState, transport, tracker, SIM_SENTINELS),
+    /offline/i
+  );
+
+  // Verify local tombstones & remote pre-offline doc untouched
+  assert.ok(pending.has('tasks/task_today_2'));
+  assert.ok(sim.docs.has(`users/${uid}/tasks/task_today_2`));
+  assert.equal(sim.docs.has(`users/${uid}/tasks/task_offline_new`), false);
+
+  // Even if loadCloudWorkspaceCore runs before flush, pending delete prevents resurrection!
+  sim.online = true;
+  const preFlushLoaded = await loadCloudWorkspaceCore(uid, transport, tracker);
+  assert.equal(preFlushLoaded?.tasks?.some((t) => t.id === 'task_today_2'), false);
+
+  // Reconnect & retry sync -> deletes task_today_2, creates task_offline_new, clears pending tombstone
+  const reconnectRes = await syncWorkspaceToCloudCore(uid, offlineState, transport, tracker, SIM_SENTINELS);
+  assert.equal(reconnectRes.deletedCount, 1);
+  assert.equal(sim.docs.has(`users/${uid}/tasks/task_today_2`), false);
+  assert.ok(sim.docs.has(`users/${uid}/tasks/task_offline_new`));
+  assert.equal(pending.size, 0);
+
+  // Verify zero duplicate tasks
+  const postFlushLoaded = await loadCloudWorkspaceCore(uid, transport, createSyncSessionTracker());
+  const offlineTaskCount = postFlushLoaded?.tasks?.filter((t) => t.id === 'task_offline_new').length;
+  assert.equal(offlineTaskCount, 1);
+});
+
+test('Scenario 15: cross-user access and unverified email writes are strictly rejected', async () => {
+  const sim = new RulesEnforcingFirestoreSim();
+  const transport = sim.createTransport();
+  const uidAlice = 'user_alice';
+  const uidBob = 'user_bob';
+
+  const aliceState = buildFullTestWorkspace(uidAlice);
+  await syncWorkspaceToCloudCore(uidAlice, aliceState, transport, createSyncSessionTracker(), SIM_SENTINELS);
+
+  // Bob attempts to read or overwrite Alice's workspace -> PERMISSION_DENIED
+  sim.currentAuth = { uid: uidBob, emailVerified: true };
+  await assert.rejects(
+    () => loadCloudWorkspaceCore(uidAlice, transport, createSyncSessionTracker()),
+    /PERMISSION_DENIED/
+  );
+  await assert.rejects(
+    () => syncWorkspaceToCloudCore(uidAlice, aliceState, transport, createSyncSessionTracker(), SIM_SENTINELS),
+    /PERMISSION_DENIED/
+  );
+  await assert.rejects(
+    () => deleteCloudAccountDataCore(uidAlice, transport, createSyncSessionTracker()),
+    /PERMISSION_DENIED/
+  );
+
+  // Alice's data remains completely intact
+  sim.currentAuth = { uid: uidAlice, emailVerified: true };
+  const aliceReloaded = await loadCloudWorkspaceCore(uidAlice, transport, createSyncSessionTracker());
+  assert.equal(aliceReloaded?.planners?.length, aliceState.planners.length);
+
+  // Unverified email user cannot write even to their own UID
+  sim.currentAuth = { uid: uidBob, emailVerified: false };
+  const bobState = buildFullTestWorkspace(uidBob);
+  await assert.rejects(
+    () => syncWorkspaceToCloudCore(uidBob, bobState, transport, createSyncSessionTracker(), SIM_SENTINELS),
+    /Verified email required/
+  );
+});
+
+test('Scenario 16: legacy and Firestore Timestamp objects normalize into canonical date strings safely', async () => {
+  const sim = new RulesEnforcingFirestoreSim();
+  const transport = sim.createTransport();
+  const uid = 'user_legacy';
+  sim.currentAuth = { uid, emailVerified: true };
+
+  // Directly seed legacy Firestore documents with Timestamp objects, plain {seconds, nanoseconds}, missing optional fields
+  const tsObj = makeTimestamp(Date.UTC(2026, 4, 15, 10, 30, 0));
+  sim.docs.set(`users/${uid}`, {
+    userId: uid,
+    displayName: 'Legacy Student',
+    preferredLanguage: 'en',
+    dailyAvailableMinutes: 240,
+    theme: 'light',
+    createdAt: tsObj,
+    updatedAt: { seconds: 1778841000, nanoseconds: 0 },
+  });
+  sim.docs.set(`users/${uid}/planners/p_legacy`, {
+    id: 'p_legacy',
+    userId: uid,
+    name: 'Legacy Planner',
+    status: 'active',
+    isPrimary: true,
+    schedulingMode: 'balanced',
+    dailyCapacityMinutes: 240,
+    createdAt: tsObj,
+    updatedAt: tsObj,
+  });
+  sim.docs.set(`users/${uid}/tasks/t_legacy`, {
+    id: 't_legacy',
+    userId: uid,
+    plannerId: 'p_legacy',
+    date: '2026-05-15',
+    taskType: 'custom',
+    title: 'Legacy Task Without isManual',
+    estimatedMinutes: 30,
+    priority: 'medium',
+    sequence: 1,
+    status: 'pending',
+    // intentionally omit createdAt, updatedAt, isManual
+  });
+  sim.docs.set(`users/${uid}/taskHistory/h_legacy`, {
+    id: 'h_legacy',
+    userId: uid,
+    plannerId: 'p_legacy',
+    taskId: 't_legacy',
+    action: 'created',
+    toStatus: 'pending',
+    createdAt: tsObj,
+    // intentionally omit taskTitle and timestamp
+  });
+  sim.docs.set(`users/${uid}/customExamNotices/n_legacy`, {
+    id: 'n_legacy',
+    userId: uid,
+    title: 'Legacy Notice',
+    examName: 'NEET',
+    category: 'Official Notice',
+    isOfficial: false,
+    createdAt: tsObj,
+    // intentionally omit summary
+  });
+
+  const loaded = await loadCloudWorkspaceCore(uid, transport, createSyncSessionTracker());
+  assert.ok(loaded);
+  assert.equal(loaded.profile?.createdAt, '2026-05-15T10:30:00.000Z');
+  assert.equal(loaded.profile?.updatedAt, new Date(1778841000 * 1000).toISOString());
+  assert.equal(loaded.tasks?.[0].isManual, false);
+  assert.ok(typeof loaded.tasks?.[0].createdAt === 'string' && loaded.tasks[0].createdAt.length > 0);
+  assert.equal(loaded.taskHistory?.[0].taskTitle, '');
+  assert.equal(loaded.taskHistory?.[0].timestamp, '2026-05-15T10:30:00.000Z');
+  assert.equal(loaded.customExamNotices?.[0].summary, '');
+
+  // Helper edge cases
+  assert.equal(normalizeTimestampValue(undefined, 'fallback'), 'fallback');
+  assert.equal(normalizeTimestampValue('2026-11-30', 'fallback'), '2026-11-30');
+  assert.equal(normalizeTimestampValue({ _seconds: 1700000000, _nanoseconds: 0 }), new Date(1700000000 * 1000).toISOString());
+
+  // Verify collectWorkspaceDocKeys includes all 12 subcollection keys cleanly
+  const full = buildFullTestWorkspace(uid);
+  const keys = collectWorkspaceDocKeys(full);
+  assert.ok(keys.has('customExamNotices/notice_custom_1'));
+  assert.ok(keys.has(`dailyPlans/${full.dailyPlans[0].id}`));
+  assert.ok(keys.has(`taskHistory/${full.taskHistory[0].id}`));
+
+  // Verify planWorkspaceSyncOps never emits update for immutable docs already known on server
+  const known = new Set<string>([
+    `users/${uid}`,
+    `users/${uid}/taskHistory/${full.taskHistory[0].id}`,
+    `users/${uid}/customExamNotices/notice_custom_1`,
+  ]);
+  const ops = planWorkspaceSyncOps(uid, full, known, new Set(), SIM_SENTINELS);
+  assert.equal(
+    ops.some(
+      (o) =>
+        (o.col === 'taskHistory' && o.id === full.taskHistory[0].id) ||
+        (o.col === 'customExamNotices' && o.id === 'notice_custom_1')
+    ),
+    false
+  );
+});
+
+test('Connection check returns false when offline or unauthenticated and tombstone reconciliation is scoped per UID', async () => {
+  const client = await import('./firebaseClient');
+  const origNavigator = globalThis.navigator;
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { onLine: false },
+      configurable: true,
+    });
+    const offlineCheck = await client.checkFirestoreConnection();
+    assert.equal(offlineCheck.ok, false);
+    assert.equal(offlineCheck.status, 'offline');
+    assert.equal(await client.testFirestoreConnection(), false);
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: origNavigator,
+      configurable: true,
+    });
+  }
+
+  // Test tombstone diffing & per-UID isolation via in-memory localStorage mock
+  const store = new Map<string, string>();
+  const origStorage = (globalThis as Record<string, unknown>).localStorage;
+  (globalThis as Record<string, unknown>).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+  };
+
+  try {
+    const s1 = buildFullTestWorkspace('uid_1');
+    const s2: StudyWorkspaceState = {
+      ...s1,
+      tasks: s1.tasks.filter((t) => t.id !== 'task_today_2'),
+      customExamNotices: [],
+    };
+    client.reconcilePendingDeletionsFromState('uid_1', s1, s2);
+    const pending1 = client.getPendingDeletesForUid('uid_1');
+    assert.ok(pending1.includes('tasks/task_today_2'));
+    assert.ok(pending1.includes('customExamNotices/notice_custom_1'));
+    assert.equal(client.getPendingDeletesForUid('uid_2').length, 0);
+
+    // Re-adding task_today_2 clears its tombstone while keeping notice_custom_1
+    const s3: StudyWorkspaceState = {
+      ...s2,
+      tasks: s1.tasks,
+    };
+    client.reconcilePendingDeletionsFromState('uid_1', s2, s3);
+    const pendingAfterReadd = client.getPendingDeletesForUid('uid_1');
+    assert.equal(pendingAfterReadd.includes('tasks/task_today_2'), false);
+    assert.ok(pendingAfterReadd.includes('customExamNotices/notice_custom_1'));
+
+    // Error formatter turns offline JSON errors into clear human-readable text
+    const msg = client.formatSyncErrorMessage(
+      new Error(JSON.stringify({ error: 'Failed because the client is offline.' }))
+    );
+    assert.match(msg, /Offline/i);
+  } finally {
+    if (origStorage === undefined) {
+      delete (globalThis as Record<string, unknown>).localStorage;
+    } else {
+      (globalThis as Record<string, unknown>).localStorage = origStorage;
+    }
+  }
+});
+
+test('Task 0.2A.5: DailyPlan deduplication, legacy backwards-compatibility, and failed-chunk deletion retry under rules', async () => {
+  const sim = new RulesEnforcingFirestoreSim();
+  const transport = sim.createTransport();
+  const tracker = createSyncSessionTracker();
+  const uid = 'user_rules_02a5';
+  sim.currentAuth = { uid, emailVerified: true };
+
+  // 1. Legacy DailyPlan without removedTaskIds & with duplicate taskIds normalizes cleanly
+  const legacyRawDp = {
+    id: 'dp_legacy_1',
+    userId: uid,
+    plannerId: 'plan_1',
+    date: '2026-11-30',
+    capacityMinutes: 300,
+    taskIds: ['t1', 't2', 't1', 't3', 't2'],
+    isLocked: false,
+    createdAt: makeTimestamp(sim.clockMs),
+    updatedAt: makeTimestamp(sim.clockMs),
+  };
+  sim.docs.set(`users/${uid}/dailyPlans/dp_legacy_1`, legacyRawDp);
+
+  const normalizedLegacy = normalizeLoadedDoc(
+    'dailyPlans',
+    'dp_legacy_1',
+    legacyRawDp,
+    uid,
+    '2026-11-30T00:00:00.000Z'
+  ) as StudyWorkspaceState['dailyPlans'][number];
+  assert.deepEqual(normalizedLegacy.taskIds, ['t1', 't2', 't3']);
+  assert.equal(normalizedLegacy.removedTaskIds, undefined);
+
+  // Merge local plan with duplicate taskIds and removedTaskIds against legacy remote doc
+  const merged = mergeConcurrentDailyPlan(
+    {
+      ...normalizedLegacy,
+      taskIds: ['t1', 't1', 't4', 't3', 't4'],
+      removedTaskIds: ['t2', 't2'],
+    },
+    legacyRawDp,
+    uid,
+    new Set()
+  );
+  assert.deepEqual(merged.taskIds, ['t1', 't4', 't3']);
+  assert.deepEqual(merged.removedTaskIds, ['t2']);
+
+  // Deduplication in backup import
+  const seed = createInitialSeedState(uid);
+  seed.dailyPlans[0].taskIds = ['task_today_1', 'task_today_1', 'task_today_2', 'task_today_2'];
+  seed.dailyPlans[0].removedTaskIds = ['task_old', 'task_old'];
+  const imported = validateAndNormalizeImportedWorkspace(seed, uid);
+  assert.equal(imported.ok, true);
+  if (imported.ok) {
+    assert.deepEqual(imported.workspace.dailyPlans[0].taskIds, ['task_today_1', 'task_today_2']);
+    assert.deepEqual(imported.workspace.dailyPlans[0].removedTaskIds, ['task_old']);
+  }
+
+  // Helper add/remove transitions keep removedTaskIds and taskIds mutually consistent and deduplicated
+  const afterRemove = removeTaskIdsFromDailyPlan(normalizedLegacy, ['t2', 't2']);
+  assert.deepEqual(afterRemove.taskIds, ['t1', 't3']);
+  assert.deepEqual(afterRemove.removedTaskIds, ['t2']);
+  const afterReadd = addTaskIdsToDailyPlan(afterRemove, ['t2', 't2']);
+  assert.deepEqual(afterReadd.taskIds, ['t1', 't3', 't2']);
+  assert.equal(afterReadd.removedTaskIds, undefined);
+
+  // Syncing with rules-enforcing sim commits removedTaskIds updates and clears removedTaskIds cleanly
+  const syncState = createInitialSeedState(uid);
+  await syncWorkspaceToCloudCore(uid, syncState, transport, tracker, SIM_SENTINELS);
+  const removedState: StudyWorkspaceState = {
+    ...syncState,
+    dailyPlans: [removeTaskIdsFromDailyPlan(syncState.dailyPlans[0], [syncState.tasks[0].id])],
+  };
+  await syncWorkspaceToCloudCore(uid, removedState, transport, tracker, SIM_SENTINELS);
+  const remoteAfterRemove = sim.docs.get(`users/${uid}/dailyPlans/${syncState.dailyPlans[0].id}`)!;
+  assert.deepEqual(remoteAfterRemove.removedTaskIds, [syncState.tasks[0].id]);
+
+  // Explicit re-add clears remote removedTaskIds
+  const readdedState: StudyWorkspaceState = {
+    ...syncState,
+    dailyPlans: [addTaskIdsToDailyPlan(removedState.dailyPlans[0], [syncState.tasks[0].id])],
+  };
+  await syncWorkspaceToCloudCore(uid, readdedState, transport, tracker, SIM_SENTINELS);
+  const remoteAfterReadd = sim.docs.get(`users/${uid}/dailyPlans/${syncState.dailyPlans[0].id}`)!;
+  assert.deepEqual(remoteAfterReadd.removedTaskIds, []);
+  assert.ok((remoteAfterReadd.taskIds as string[]).includes(syncState.tasks[0].id));
+
+  // 2. Failed-chunk deletion retry preserves remaining tombstones & clears cleanly on retry
+  const chunkTracker = createSyncSessionTracker();
+  const baseChunk = createInitialSeedState(uid);
+  const manyTasks: StudyTask[] = [];
+  for (let i = 0; i < 12; i++) {
+    manyTasks.push({
+      ...baseChunk.tasks[0],
+      id: `chunk_task_${i}`,
+      title: `Chunk Task ${i}`,
+    });
+  }
+  const fullChunkState: StudyWorkspaceState = {
+    ...baseChunk,
+    tasks: [...baseChunk.tasks, ...manyTasks],
+  };
+  await syncWorkspaceToCloudCore(uid, fullChunkState, transport, chunkTracker, SIM_SENTINELS);
+  assert.ok(sim.docs.has(`users/${uid}/tasks/chunk_task_11`));
+
+  // Delete all 12 extra tasks locally, force chunk #2 to fail with chunkSize = 5
+  const afterMassDelete: StudyWorkspaceState = {
+    ...baseChunk,
+  };
+  const pendingSet = new Set(manyTasks.map((t) => deleteKey('tasks', t.id)));
+  chunkTracker.pendingDeletesByUid.set(uid, pendingSet);
+
+  let deleteChunksSeen = 0;
+  const flakyTransport: SyncTransport = {
+    ...transport,
+    commitOps: async (ops) => {
+      if (ops.some((o) => o.kind === 'delete')) {
+        deleteChunksSeen++;
+        if (deleteChunksSeen === 2) {
+          throw new Error('Transient chunk 2 failure');
+        }
+      }
+      return transport.commitOps(ops);
+    },
+  };
+
+  await assert.rejects(
+    () => syncWorkspaceToCloudCore(uid, afterMassDelete, flakyTransport, chunkTracker, SIM_SENTINELS, 5),
+    /Transient chunk 2 failure/
+  );
+  // First chunk's tombstones succeeded and cleared; remaining chunk tombstones stayed queued!
+  assert.ok(chunkTracker.pendingDeletesByUid.get(uid)!.size > 0);
+  const remainingBeforeRetry = Array.from(sim.docs.keys()).filter((k) =>
+    k.includes('chunk_task_')
+  );
+  assert.ok(remainingBeforeRetry.length > 0 && remainingBeforeRetry.length < 12);
+
+  // Retry succeeds and deletes all remaining chunk tasks
+  await syncWorkspaceToCloudCore(uid, afterMassDelete, transport, chunkTracker, SIM_SENTINELS, 5);
+  const remainingAfterRetry = Array.from(sim.docs.keys()).filter((k) =>
+    k.includes('chunk_task_')
+  );
+  assert.equal(remainingAfterRetry.length, 0);
+  assert.equal(chunkTracker.pendingDeletesByUid.get(uid)!.size, 0);
+  assert.deepEqual(dedupeStringList(['a', 'b', 'a', 'c']), ['a', 'b', 'c']);
+});
+
+test('0.2A.7-boundary: DailyPlan removedTaskIds allows 1000 markers, rejects >1000 pre-commit without silent truncation, and succeeds on retry after reduction', async () => {
+  const sim = new RulesEnforcingFirestoreSim();
+  const baseTransport = sim.createTransport();
+  let commitCalls = 0;
+  const countingTransport: SyncTransport = {
+    ...baseTransport,
+    commitOps: async (ops) => {
+      commitCalls++;
+      return baseTransport.commitOps(ops);
+    },
+  };
+  const tracker = createSyncSessionTracker();
+  const uid = 'user_dp_boundary';
+  sim.currentAuth = { uid, emailVerified: true };
+
+  // Seed initial workspace
+  const base = createInitialSeedState(uid);
+  const dpId = base.dailyPlans[0].id;
+  await syncWorkspaceToCloudCore(uid, base, countingTransport, tracker, SIM_SENTINELS);
+
+  // 1. Exactly 1,000 unique removedTaskIds succeeds cleanly under RulesEnforcingFirestoreSim
+  const exact1000 = Array.from({ length: MAX_DAILY_PLAN_REMOVED_TASK_IDS }, (_, i) => `rem_1k_${i}`);
+  const state1000: StudyWorkspaceState = {
+    ...base,
+    dailyPlans: [
+      {
+        ...base.dailyPlans[0],
+        removedTaskIds: exact1000,
+      },
+    ],
+  };
+  await syncWorkspaceToCloudCore(uid, state1000, countingTransport, tracker, SIM_SENTINELS);
+  const remote1000 = sim.docs.get(`users/${uid}/dailyPlans/${dpId}`)!;
+  assert.equal((remote1000.removedTaskIds as string[]).length, 1000);
+
+  const loaded1000 = await loadCloudWorkspaceCore(uid, baseTransport, tracker);
+  assert.equal(loaded1000?.dailyPlans?.[0].removedTaskIds?.length, 1000);
+
+  // 2. 1,001 unique markers (direct) fails cleanly BEFORE commitOps is ever called
+  const direct1001 = [...exact1000, 'rem_1k_overflow'];
+  const state1001: StudyWorkspaceState = {
+    ...state1000,
+    dailyPlans: [
+      {
+        ...state1000.dailyPlans[0],
+        removedTaskIds: direct1001,
+      },
+    ],
+  };
+  const commitsBeforeDirectOverflow = commitCalls;
+  await assert.rejects(
+    () => syncWorkspaceToCloudCore(uid, state1001, countingTransport, tracker, SIM_SENTINELS),
+    (err: unknown) =>
+      err instanceof DailyPlanRemovedLimitError &&
+      err.dailyPlanId === dpId &&
+      err.markerCount === 1001 &&
+      err.maxAllowed === 1000
+  );
+  assert.equal(commitCalls, commitsBeforeDirectOverflow);
+  assert.equal((sim.docs.get(`users/${uid}/dailyPlans/${dpId}`)!.removedTaskIds as string[]).length, 1000);
+  // Zero silent truncation of local markers
+  assert.equal(state1001.dailyPlans[0].removedTaskIds?.length, 1001);
+
+  // 3. Concurrent union exceeding 1,000 (600 existing remote + 500 distinct local = 1,100 unique)
+  //    also fails pre-commit before emitting batch ops!
+  const simConcurrent = new RulesEnforcingFirestoreSim();
+  simConcurrent.currentAuth = { uid, emailVerified: true };
+  const baseTransportConcurrent = simConcurrent.createTransport();
+  let commitCallsConcurrent = 0;
+  const countingTransportConcurrent: SyncTransport = {
+    ...baseTransportConcurrent,
+    commitOps: async (ops) => {
+      commitCallsConcurrent++;
+      return baseTransportConcurrent.commitOps(ops);
+    },
+  };
+  const trackerDeviceA = createSyncSessionTracker();
+  const remote600 = Array.from({ length: 600 }, (_, i) => `rem_remote_${i}`);
+  const state600: StudyWorkspaceState = {
+    ...base,
+    dailyPlans: [
+      {
+        ...base.dailyPlans[0],
+        removedTaskIds: remote600,
+      },
+    ],
+  };
+  await syncWorkspaceToCloudCore(
+    uid,
+    state600,
+    countingTransportConcurrent,
+    trackerDeviceA,
+    SIM_SENTINELS
+  );
+
+  const trackerDeviceB = createSyncSessionTracker();
+  const local500 = Array.from({ length: 500 }, (_, i) => `rem_local_${i}`);
+  const deviceBOverflow: StudyWorkspaceState = {
+    ...base,
+    dailyPlans: [
+      {
+        ...base.dailyPlans[0],
+        removedTaskIds: local500,
+      },
+    ],
+  };
+  const commitsBeforeMergeOverflow = commitCallsConcurrent;
+  await assert.rejects(
+    () =>
+      syncWorkspaceToCloudCore(
+        uid,
+        deviceBOverflow,
+        countingTransportConcurrent,
+        trackerDeviceB,
+        SIM_SENTINELS
+      ),
+    (err: unknown) =>
+      err instanceof DailyPlanRemovedLimitError && err.markerCount === 1100
+  );
+  assert.equal(commitCallsConcurrent, commitsBeforeMergeOverflow);
+  assert.equal(
+    (simConcurrent.docs.get(`users/${uid}/dailyPlans/${dpId}`)!.removedTaskIds as string[]).length,
+    600
+  );
+
+  // 4. Retry once reduced <= 1,000 (e.g., re-adding 'rem_1k_overflow') succeeds cleanly
+  const trackerRetry = createSyncSessionTracker();
+  await syncWorkspaceToCloudCore(uid, state1000, countingTransport, trackerRetry, SIM_SENTINELS);
+  const overflowReadded = addTaskIdsToDailyPlan(state1001.dailyPlans[0], ['rem_1k_overflow']);
+  trackerRetry.pendingDailyPlanReaddsByUid.set(uid, new Set([`${dpId}::rem_1k_overflow`]));
+  const retryRes = await syncWorkspaceToCloudCore(
+    uid,
+    { ...state1001, dailyPlans: [overflowReadded] },
+    countingTransport,
+    trackerRetry,
+    SIM_SENTINELS
+  );
+  assert.ok(retryRes.writtenCount >= 1);
+  assert.ok(retryRes.effectiveState.dailyPlans[0].taskIds.includes('rem_1k_overflow'));
+  assert.equal(retryRes.effectiveState.dailyPlans[0].removedTaskIds?.length, 1000);
+});
+
+test('0.2B.2B-G01: validateAndNormalizeImportedWorkspace and normalizeLoadedDoc sanitize corrupt/out-of-range numeric fields', () => {
+  const uid = 'user_num_norm';
+  const seed = createInitialSeedState(uid);
+  const corruptImport = {
+    ...seed,
+    profile: {
+      ...seed.profile,
+      dailyAvailableMinutes: Number.NaN,
+      preferredStudyDays: [0, 1, 9, -2, Number.NaN, 3.4],
+      revisionIntervals: [0, -3, Number.POSITIVE_INFINITY, 7],
+      chapterWeights: {
+        lectures: Number.NaN,
+        notes: 250,
+        practice: -10,
+        pyq: Number.POSITIVE_INFINITY,
+        revision: 20,
+      },
+    },
+    planners: [
+      {
+        ...seed.planners[0],
+        dailyCapacityMinutes: 0,
+        studyDays: [1, 2, 12, Number.NaN],
+      },
+    ],
+    examProfiles: [
+      {
+        ...seed.examProfiles[0],
+        targetYear: 1800,
+      },
+    ],
+    chapters: [
+      {
+        ...seed.chapters[0],
+        estimatedHours: Number.POSITIVE_INFINITY,
+        progress: {
+          lectures: Number.POSITIVE_INFINITY,
+          notes: -25,
+          practice: 50,
+          pyq: Number.NaN,
+          revision: 150,
+        },
+      },
+    ],
+  };
+
+  const imported = validateAndNormalizeImportedWorkspace(corruptImport, uid);
+  assert.equal(imported.ok, true);
+  if (imported.ok) {
+    assert.equal(imported.workspace.profile.dailyAvailableMinutes, 300);
+    assert.deepEqual(imported.workspace.profile.preferredStudyDays, [0, 1, 6, 0, 3]);
+    assert.deepEqual(imported.workspace.profile.revisionIntervals, [1, 1, 7]);
+    assert.equal(imported.workspace.profile.chapterWeights.lectures, 35);
+    assert.equal(imported.workspace.profile.chapterWeights.notes, 100);
+    assert.equal(imported.workspace.profile.chapterWeights.practice, 0);
+    assert.equal(imported.workspace.profile.chapterWeights.pyq, 15);
+    assert.equal(imported.workspace.planners[0].dailyCapacityMinutes, 30);
+    assert.deepEqual(imported.workspace.planners[0].studyDays, [1, 2, 6]);
+    assert.equal(imported.workspace.examProfiles[0].targetYear, 2024);
+    assert.equal(imported.workspace.chapters[0].estimatedHours, 0);
+    assert.equal(imported.workspace.chapters[0].progress.lectures, 0);
+    assert.equal(imported.workspace.chapters[0].progress.notes, 0);
+    assert.equal(imported.workspace.chapters[0].progress.revision, 100);
+  }
+
+  const normalizedTest = normalizeLoadedDoc(
+    'tests',
+    'test_nan',
+    {
+      plannerId: seed.planners[0].id,
+      title: 'Test NaN',
+      obtainedMarks: Number.NaN,
+      maxMarks: 300,
+    },
+    uid,
+    '2026-12-01T00:00:00.000Z'
+  ) as StudyWorkspaceState['tests'][number];
+  assert.equal(normalizedTest.obtainedMarks, undefined);
+});
+
+

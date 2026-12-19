@@ -1,0 +1,356 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Student profile, study preferences, weights, and notification settings.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "educationLevel": { "type": "string", "maxLength": 80 },
+        "board": { "type": "string", "maxLength": 80 },
+        "country": { "type": "string", "maxLength": 80 },
+        "preferredLanguage": { "type": "string", "enum": ["en", "hi"] },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "dailyAvailableMinutes": { "type": "number" },
+        "preferredStudyDays": { "type": "array" },
+        "defaultBreakDays": { "type": "array" },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "activePlannerId": { "type": "string", "maxLength": 128 },
+        "chapterWeights": { "type": "object" },
+        "revisionIntervals": { "type": "array" },
+        "notificationPrefs": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "dailyAvailableMinutes", "preferredLanguage", "theme", "createdAt", "updatedAt"]
+    },
+    "Planner": {
+      "title": "Planner",
+      "description": "Independent study planner for a goal or examination track.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["active", "paused", "archived", "completed"] },
+        "isPrimary": { "type": "boolean" },
+        "schedulingMode": { "type": "string", "enum": ["balanced", "deadline", "backlog_recovery", "revision", "custom"] },
+        "dailyCapacityMinutes": { "type": "number" },
+        "studyDays": { "type": "array" },
+        "holidays": { "type": "array" },
+        "lastGeneratedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "name", "status", "isPrimary", "schedulingMode", "dailyCapacityMinutes", "createdAt", "updatedAt"]
+    },
+    "ExamProfile": {
+      "title": "ExamProfile",
+      "description": "Target examination configuration linked to a planner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["Entrance", "Board", "Other"] },
+        "examType": { "type": "string", "maxLength": 64 },
+        "targetDate": { "type": "string", "maxLength": 32 },
+        "targetYear": { "type": "number" },
+        "priority": { "type": "string", "enum": ["primary", "secondary"] },
+        "targetScore": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "paused", "completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "name", "category", "targetDate", "priority", "status", "createdAt", "updatedAt"]
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Academic subject within a planner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 60 },
+        "examProfileIds": { "type": "array" },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+        "targetCompletionDate": { "type": "string", "maxLength": 32 },
+        "estimatedHours": { "type": "number" },
+        "color": { "type": "string", "maxLength": 32 },
+        "notes": { "type": "string", "maxLength": 1500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "name", "category", "priority", "estimatedHours", "createdAt", "updatedAt"]
+    },
+    "Chapter": {
+      "title": "Chapter",
+      "description": "Syllabus chapter with weighted progress components and subtopics.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["not_started", "in_progress", "completed", "needs_revision", "on_hold"] },
+        "difficulty": { "type": "string", "enum": ["easy", "medium", "hard"] },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+        "estimatedHours": { "type": "number" },
+        "prerequisiteIds": { "type": "array" },
+        "subtopics": { "type": "array" },
+        "progress": { "type": "object" },
+        "applicableComponents": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "subjectId", "title", "status", "difficulty", "priority", "estimatedHours", "progress", "createdAt", "updatedAt"]
+    },
+    "Lecture": {
+      "title": "Lecture",
+      "description": "Recorded or live lecture session with playback speed and notes duration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chapterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "url": { "type": "string", "maxLength": 500 },
+        "durationMinutes": { "type": "number" },
+        "playbackSpeed": { "type": "number" },
+        "notesMinutes": { "type": "number" },
+        "watchedMinutes": { "type": "number" },
+        "resumePositionMinutes": { "type": "number" },
+        "scheduledDate": { "type": "string", "maxLength": 32 },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+        "status": { "type": "string", "enum": ["not_started", "in_progress", "completed", "skipped"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "subjectId", "chapterId", "title", "durationMinutes", "playbackSpeed", "notesMinutes", "status", "createdAt", "updatedAt"]
+    },
+    "StudyTask": {
+      "title": "StudyTask",
+      "description": "Scheduled daily study task across lectures, notes, practice, PYQs, tests, and revision.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "maxLength": 128 },
+        "chapterId": { "type": "string", "maxLength": 128 },
+        "lectureId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 32 },
+        "originalDate": { "type": "string", "maxLength": 32 },
+        "taskType": { "type": "string", "enum": ["lecture", "notes", "practice", "pyq", "test", "revision", "review", "custom"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "estimatedMinutes": { "type": "number" },
+        "actualMinutes": { "type": "number" },
+        "priority": { "type": "string", "enum": ["urgent", "high", "medium", "low"] },
+        "sequence": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "skipped", "deferred"] },
+        "skipReason": { "type": "string", "maxLength": 300 },
+        "isFixed": { "type": "boolean" },
+        "isManual": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "date", "taskType", "title", "estimatedMinutes", "priority", "sequence", "status", "createdAt", "updatedAt"]
+    },
+    "DailyPlan": {
+      "title": "DailyPlan",
+      "description": "Immutable daily plan snapshot per date and planner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "maxLength": 32 },
+        "capacityMinutes": { "type": "number" },
+        "taskIds": { "type": "array" },
+        "removedTaskIds": { "type": "array" },
+        "isLocked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "date", "capacityMinutes", "taskIds", "createdAt", "updatedAt"]
+    },
+    "PracticeRecord": {
+      "title": "PracticeRecord",
+      "description": "DPP, assignment, worksheet, or PYQ practice session record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chapterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "practiceType": { "type": "string", "enum": ["dpp", "assignment", "worksheet", "pyq"] },
+        "totalQuestions": { "type": "number" },
+        "attemptedQuestions": { "type": "number" },
+        "correctAnswers": { "type": "number" },
+        "incorrectAnswers": { "type": "number" },
+        "skippedQuestions": { "type": "number" },
+        "difficulty": { "type": "string", "enum": ["easy", "medium", "hard"] },
+        "resourceLink": { "type": "string", "maxLength": 500 },
+        "completionDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["pending", "completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "subjectId", "chapterId", "title", "practiceType", "totalQuestions", "status", "createdAt", "updatedAt"]
+    },
+    "TestRecord": {
+      "title": "TestRecord",
+      "description": "Mock test or exam record with marks, subject breakdowns, and edit audit history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examProfileId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "subjectIds": { "type": "array" },
+        "chapterIds": { "type": "array" },
+        "testDate": { "type": "string", "maxLength": 32 },
+        "durationMinutes": { "type": "number" },
+        "maxMarks": { "type": "number" },
+        "obtainedMarks": { "type": "number" },
+        "correctCount": { "type": "number" },
+        "incorrectCount": { "type": "number" },
+        "unattemptedCount": { "type": "number" },
+        "analysisNotes": { "type": "string", "maxLength": 2000 },
+        "retestDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["scheduled", "completed"] },
+        "auditHistory": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "title", "testDate", "durationMinutes", "maxMarks", "status", "createdAt", "updatedAt"]
+    },
+    "RevisionRecord": {
+      "title": "RevisionRecord",
+      "description": "Spaced repetition revision item for a chapter or topic.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chapterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "topicTitle": { "type": "string", "maxLength": 180 },
+        "cycleNumber": { "type": "number" },
+        "intervalDays": { "type": "number" },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "completedDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["pending", "completed", "overdue"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "subjectId", "chapterId", "cycleNumber", "intervalDays", "dueDate", "status", "createdAt", "updatedAt"]
+    },
+    "TaskHistoryEntry": {
+      "title": "TaskHistoryEntry",
+      "description": "Immutable history record of task status transitions, skips, and reschedules.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plannerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskTitle": { "type": "string", "maxLength": 200 },
+        "action": { "type": "string", "maxLength": 64 },
+        "fromStatus": { "type": "string", "maxLength": 32 },
+        "toStatus": { "type": "string", "maxLength": 32 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "plannerId", "taskId", "action", "toStatus", "createdAt"]
+    },
+    "CustomExamNotice": {
+      "title": "CustomExamNotice",
+      "description": "Personal exam alert or notice saved by the student.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "examName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "maxLength": 60 },
+        "source": { "type": "string", "maxLength": 120 },
+        "publicationDate": { "type": "string", "maxLength": 32 },
+        "lastVerifiedDate": { "type": "string", "maxLength": 32 },
+        "sourceUrl": { "type": "string", "maxLength": 500 },
+        "summary": { "type": "string", "maxLength": 1000 },
+        "isOfficial": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "title", "examName", "category", "isOfficial", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profile and global preferences."
+    },
+    "/users/{userId}/planners/{plannerId}": {
+      "schema": { "$ref": "#/entities/Planner" },
+      "description": "User's independent study planners."
+    },
+    "/users/{userId}/examProfiles/{examId}": {
+      "schema": { "$ref": "#/entities/ExamProfile" },
+      "description": "Examination targets linked to planners."
+    },
+    "/users/{userId}/subjects/{subjectId}": {
+      "schema": { "$ref": "#/entities/Subject" },
+      "description": "Academic subjects per planner."
+    },
+    "/users/{userId}/chapters/{chapterId}": {
+      "schema": { "$ref": "#/entities/Chapter" },
+      "description": "Syllabus chapters with subtopics and weighted progress."
+    },
+    "/users/{userId}/lectures/{lectureId}": {
+      "schema": { "$ref": "#/entities/Lecture" },
+      "description": "Lecture entries with speed and notes time calculations."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/StudyTask" },
+      "description": "Scheduled study tasks across daily plans."
+    },
+    "/users/{userId}/dailyPlans/{planDateId}": {
+      "schema": { "$ref": "#/entities/DailyPlan" },
+      "description": "Daily plan snapshots per planner and date."
+    },
+    "/users/{userId}/practiceRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/PracticeRecord" },
+      "description": "DPP, assignment, worksheet, and PYQ practice sessions."
+    },
+    "/users/{userId}/tests/{testId}": {
+      "schema": { "$ref": "#/entities/TestRecord" },
+      "description": "Tests and mock examination records with audit logs."
+    },
+    "/users/{userId}/revisionRecords/{revisionId}": {
+      "schema": { "$ref": "#/entities/RevisionRecord" },
+      "description": "Spaced repetition revision schedule and logs."
+    },
+    "/users/{userId}/taskHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/TaskHistoryEntry" },
+      "description": "Append-only task action and backlog history."
+    },
+    "/users/{userId}/customExamNotices/{noticeId}": {
+      "schema": { "$ref": "#/entities/CustomExamNotice" },
+      "description": "User-saved exam notices and reminders."
+    }
+  }
+}
