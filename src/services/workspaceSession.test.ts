@@ -35,6 +35,7 @@ import {
   allocateUniqueHistoryId,
   applyBacklogRecoveryToWorkspace,
   applyDeleteChapterToWorkspace,
+  applyDeleteLectureToWorkspace,
   applyDeleteSubjectToWorkspace,
   applyDeleteTaskToWorkspace,
   applyGeneratedScheduleToWorkspace,
@@ -4821,3 +4822,259 @@ test('0.2B.6-FIX1: applyBacklogRecoveryToWorkspace allocates unique sanitized ID
   );
 });
 
+// ============================================================================
+// Task 0.2B.7A: Lecture Deletion Integrity (D-01)
+// ============================================================================
+
+test('0.2B.7A: applyDeleteLectureToWorkspace handles missing ID and lecture with zero linked tasks', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const baseWs: StudyWorkspaceState = {
+    ...ctx.ws,
+    tasks: ctx.ws.tasks.filter((t) => t.lectureId !== ctx.lecP1Id),
+    dailyPlans: [
+      {
+        id: 'dp_p1',
+        userId: 'u_c03',
+        plannerId: ctx.p1Id,
+        date: '2026-12-01',
+        capacityMinutes: 300,
+        taskIds: [ctx.taskP2Id],
+        isLocked: false,
+        createdAt: '2026-12-01',
+        updatedAt: '2026-12-01',
+      },
+    ],
+    taskHistory: [
+      {
+        id: 'h_keep',
+        userId: 'u_c03',
+        plannerId: ctx.p1Id,
+        taskId: ctx.taskP2Id,
+        taskTitle: 'Keep',
+        action: 'created',
+        toStatus: 'pending',
+        timestamp: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+  };
+  const snapshot = JSON.stringify(baseWs);
+
+  // Case 6: nonexistent lecture returns exact prev reference
+  assert.strictEqual(applyDeleteLectureToWorkspace(baseWs, 'missing_lec', '2026-12-25'), baseWs);
+
+  // Case 1: existing lecture with zero linked tasks removes only that lecture and keeps exact refs
+  const next = applyDeleteLectureToWorkspace(baseWs, ctx.lecP1Id, '2026-12-25');
+  assert.equal(next.lectures.some((l) => l.id === ctx.lecP1Id), false);
+  assert.strictEqual(
+    next.lectures.find((l) => l.id === ctx.lecP2Id),
+    baseWs.lectures.find((l) => l.id === ctx.lecP2Id)
+  );
+  assert.strictEqual(next.tasks, baseWs.tasks);
+  assert.strictEqual(next.dailyPlans, baseWs.dailyPlans);
+  assert.strictEqual(next.taskHistory, baseWs.taskHistory);
+  assert.equal(JSON.stringify(baseWs), snapshot);
+});
+
+test('0.2B.7A: applyDeleteLectureToWorkspace unlinks single task and enables subsequent subjectId/chapterId edit', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const singleTask = makeLinkedTask(
+    'u_c03',
+    't_single',
+    ctx.p1Id,
+    ctx.subP1Id,
+    ctx.chP1Id,
+    ctx.lecP1Id,
+    'in_progress',
+    {
+      date: '2026-12-10',
+      originalDate: '2026-12-09',
+      estimatedMinutes: 75,
+      actualMinutes: 30,
+      sequence: 2,
+      skipReason: undefined,
+      updatedAt: '2026-12-10',
+    }
+  );
+  const ws: StudyWorkspaceState = {
+    ...ctx.ws,
+    tasks: [singleTask],
+    dailyPlans: [
+      {
+        id: 'dp_single',
+        userId: 'u_c03',
+        plannerId: ctx.p1Id,
+        date: '2026-12-10',
+        capacityMinutes: 300,
+        taskIds: ['t_single'],
+        isLocked: false,
+        createdAt: '2026-12-10',
+        updatedAt: '2026-12-10',
+      },
+    ],
+    taskHistory: [],
+  };
+  const snapshot = JSON.stringify(ws);
+
+  const after = applyDeleteLectureToWorkspace(ws, ctx.lecP1Id, '2026-12-26');
+  assert.equal(after.lectures.some((l) => l.id === ctx.lecP1Id), false);
+  const unlinked = after.tasks[0];
+  assert.equal(unlinked.lectureId, undefined);
+  assert.equal(unlinked.updatedAt, '2026-12-26');
+  assert.equal(unlinked.id, 't_single');
+  assert.equal(unlinked.plannerId, ctx.p1Id);
+  assert.equal(unlinked.subjectId, ctx.subP1Id);
+  assert.equal(unlinked.chapterId, ctx.chP1Id);
+  assert.equal(unlinked.status, 'in_progress');
+  assert.equal(unlinked.estimatedMinutes, 75);
+  assert.equal(unlinked.actualMinutes, 30);
+  assert.equal(unlinked.date, '2026-12-10');
+  assert.equal(unlinked.originalDate, '2026-12-09');
+  assert.equal(unlinked.sequence, 2);
+  assert.strictEqual(after.dailyPlans, ws.dailyPlans);
+  assert.strictEqual(after.taskHistory, ws.taskHistory);
+  assert.equal(JSON.stringify(ws), snapshot);
+
+  // Case 13: updateTaskInWorkspace can now change subjectId and chapterId cleanly
+  const moved = updateTaskInWorkspace(
+    after,
+    't_single',
+    { subjectId: ctx.subP1bId, chapterId: ctx.chP1bId },
+    '2026-12-27'
+  );
+  assert.notStrictEqual(moved, after);
+  assert.equal(moved.tasks[0].subjectId, ctx.subP1bId);
+  assert.equal(moved.tasks[0].chapterId, ctx.chP1bId);
+  assert.equal(moved.tasks[0].lectureId, undefined);
+});
+
+test('0.2B.7A: applyDeleteLectureToWorkspace unlinks multiple mixed-status and cross-planner tasks without modifying unrelated records', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const linkedPending = makeLinkedTask('u_c03', 't_p', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'pending', {
+    date: '2026-12-10',
+    originalDate: '2026-12-08',
+    estimatedMinutes: 45,
+    actualMinutes: 0,
+    sequence: 0,
+    updatedAt: '2026-12-08',
+  });
+  const linkedInProg = makeLinkedTask('u_c03', 't_i', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'in_progress', {
+    date: '2026-12-11',
+    originalDate: '2026-12-09',
+    estimatedMinutes: 60,
+    actualMinutes: 25,
+    sequence: 1,
+    updatedAt: '2026-12-09',
+  });
+  const linkedDone = makeLinkedTask('u_c03', 't_c', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'completed', {
+    date: '2026-12-12',
+    originalDate: '2026-12-10',
+    estimatedMinutes: 90,
+    actualMinutes: 85,
+    sequence: 2,
+    updatedAt: '2026-12-10',
+  });
+  const linkedSkipped = makeLinkedTask('u_c03', 't_s', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'skipped', {
+    date: '2026-12-13',
+    originalDate: '2026-12-11',
+    estimatedMinutes: 30,
+    actualMinutes: 5,
+    sequence: 3,
+    skipReason: 'Already knew topic',
+    updatedAt: '2026-12-11',
+  });
+  const linkedDeferred = makeLinkedTask('u_c03', 't_d', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'deferred', {
+    date: '2026-12-14',
+    originalDate: '2026-12-12',
+    estimatedMinutes: 50,
+    actualMinutes: 10,
+    sequence: 4,
+    updatedAt: '2026-12-12',
+  });
+  const foreignLegacyTask = makeLinkedTask('u_c03', 't_foreign_lec', ctx.p2Id, ctx.subP2Id, ctx.chP2Id, ctx.lecP1Id, 'completed', {
+    date: '2026-12-15',
+    originalDate: '2026-12-13',
+    estimatedMinutes: 40,
+    actualMinutes: 40,
+    sequence: 5,
+    updatedAt: '2026-12-13',
+  });
+  const unrelatedTask = makeLinkedTask('u_c03', 't_other', ctx.p2Id, ctx.subP2Id, ctx.chP2Id, ctx.lecP2Id, 'pending', {
+    date: '2026-12-16',
+    originalDate: '2026-12-16',
+    estimatedMinutes: 60,
+    actualMinutes: 0,
+    sequence: 0,
+    updatedAt: '2026-12-16',
+  });
+
+  const histEntry: TaskHistoryEntry = {
+    id: 'h_orig',
+    userId: 'u_c03',
+    plannerId: ctx.p1Id,
+    taskId: 't_c',
+    taskTitle: 'Task t_c',
+    action: 'completed',
+    fromStatus: 'in_progress',
+    toStatus: 'completed',
+    timestamp: '2026-12-12T10:00:00.000Z',
+  };
+  const dp: DailyPlan = {
+    id: 'dp_mix',
+    userId: 'u_c03',
+    plannerId: ctx.p1Id,
+    date: '2026-12-10',
+    capacityMinutes: 300,
+    taskIds: ['t_p', 't_i', 't_c', 't_s', 't_d', 't_other'],
+    isLocked: false,
+    createdAt: '2026-12-10',
+    updatedAt: '2026-12-10',
+  };
+
+  const ws: StudyWorkspaceState = {
+    ...ctx.ws,
+    tasks: [linkedPending, linkedInProg, linkedDone, linkedSkipped, linkedDeferred, foreignLegacyTask, unrelatedTask],
+    dailyPlans: [dp],
+    taskHistory: [histEntry],
+  };
+  const originalTargets = [linkedPending, linkedInProg, linkedDone, linkedSkipped, linkedDeferred, foreignLegacyTask];
+  const snapshot = JSON.stringify(ws);
+
+  const after = applyDeleteLectureToWorkspace(ws, ctx.lecP1Id, '2026-12-28');
+  assert.equal(after.lectures.some((l) => l.id === ctx.lecP1Id), false);
+  // Unrelated lecture remains untouched (exact ref)
+  assert.strictEqual(
+    after.lectures.find((l) => l.id === ctx.lecP2Id),
+    ws.lectures.find((l) => l.id === ctx.lecP2Id)
+  );
+  // Unrelated task remains untouched (exact ref)
+  assert.strictEqual(
+    after.tasks.find((t) => t.id === 't_other'),
+    unrelatedTask
+  );
+  // DailyPlan and taskHistory preserved unchanged (exact refs)
+  assert.strictEqual(after.dailyPlans, ws.dailyPlans);
+  assert.deepEqual(after.dailyPlans[0].taskIds, ['t_p', 't_i', 't_c', 't_s', 't_d', 't_other']);
+  assert.strictEqual(after.taskHistory, ws.taskHistory);
+  assert.deepEqual(after.taskHistory, [histEntry]);
+
+  // Every affected task (including legacy cross-planner task) is unlinked with exact field preservation
+  for (const orig of originalTargets) {
+    const updated = after.tasks.find((t) => t.id === orig.id);
+    assert.ok(updated, `Expected task ${orig.id} to be preserved`);
+    assert.equal(updated.lectureId, undefined);
+    assert.equal(updated.updatedAt, '2026-12-28');
+    assert.equal(updated.plannerId, orig.plannerId);
+    assert.equal(updated.subjectId, orig.subjectId);
+    assert.equal(updated.chapterId, orig.chapterId);
+    assert.equal(updated.status, orig.status);
+    assert.equal(updated.estimatedMinutes, orig.estimatedMinutes);
+    assert.equal(updated.actualMinutes, orig.actualMinutes);
+    assert.equal(updated.date, orig.date);
+    assert.equal(updated.originalDate, orig.originalDate);
+    assert.equal(updated.sequence, orig.sequence);
+    assert.equal(updated.skipReason, orig.skipReason);
+  }
+
+  // Input workspace untouched
+  assert.equal(JSON.stringify(ws), snapshot);
+});

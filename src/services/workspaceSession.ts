@@ -1299,6 +1299,32 @@ export function applyDeleteTaskToWorkspace(
   };
 }
 
+export function applyDeleteLectureToWorkspace(
+  prev: StudyWorkspaceState,
+  lectureId: string,
+  now: string
+): StudyWorkspaceState {
+  if (!prev.lectures.some((l) => l.id === lectureId)) {
+    return prev;
+  }
+  const nextLectures = prev.lectures.filter((l) => l.id !== lectureId);
+  let tasksChanged = false;
+  const nextTasks = prev.tasks.map((t) => {
+    if (t.lectureId !== lectureId) return t;
+    tasksChanged = true;
+    return {
+      ...t,
+      lectureId: undefined,
+      updatedAt: now,
+    };
+  });
+  return {
+    ...prev,
+    lectures: nextLectures,
+    tasks: tasksChanged ? nextTasks : prev.tasks,
+  };
+}
+
 export function applyDeleteSubjectToWorkspace(
   prev: StudyWorkspaceState,
   subjectId: string

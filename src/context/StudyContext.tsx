@@ -69,6 +69,7 @@ import {
   addTestRecordToWorkspace,
   applyBacklogRecoveryToWorkspace,
   applyDeleteChapterToWorkspace,
+  applyDeleteLectureToWorkspace,
   applyDeleteSubjectToWorkspace,
   applyDeleteTaskToWorkspace,
   applyGeneratedScheduleToWorkspace,
@@ -1059,10 +1060,8 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const deleteLecture = useCallback((lectureId: string) => {
-    controller.update((prev) => ({
-      ...prev,
-      lectures: prev.lectures.filter((l) => l.id !== lectureId),
-    }));
+    const now = getTodayLocalStr();
+    controller.update((prev) => applyDeleteLectureToWorkspace(prev, lectureId, now));
   }, [controller]);
 
   const addTask = useCallback(
