@@ -8,7 +8,7 @@ import {
   type PracticeRecordMutationResult,
 } from '../engine/numericValidation';
 import { generateStudyPlan } from '../engine/scheduler';
-import type { DailyPlan, Lecture, LectureStatus, PracticeRecord, StudyTask, StudyWorkspaceState, TaskHistoryEntry, TaskStatus } from '../types/study';
+import type { Chapter, DailyPlan, Lecture, LectureStatus, PracticeRecord, RevisionRecord, StudyTask, StudyWorkspaceState, TaskHistoryEntry, TaskStatus, TestRecord } from '../types/study';
 import {
   addTaskIdsToDailyPlan,
   DailyPlanRemovedLimitError,
@@ -5078,3 +5078,810 @@ test('0.2B.7A: applyDeleteLectureToWorkspace unlinks multiple mixed-status and c
   // Input workspace untouched
   assert.equal(JSON.stringify(ws), snapshot);
 });
+
+// ============================================================================
+// Task 0.2B.7B Regression Tests (D-02A, D-02B, Amendment 01)
+// ============================================================================
+
+test('0.2B.7B (D-02A): applyDeleteSubjectToWorkspace returns exact prev reference when subjectId is missing', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const snapshot = JSON.stringify(ctx.ws);
+
+  const after = applyDeleteSubjectToWorkspace(ctx.ws, 'sub_does_not_exist', '2026-12-29');
+  assert.strictEqual(after, ctx.ws);
+  assert.equal(JSON.stringify(ctx.ws), snapshot);
+
+  const afterNoNow = applyDeleteSubjectToWorkspace(ctx.ws, 'sub_does_not_exist');
+  assert.strictEqual(afterNoNow, ctx.ws);
+});
+
+test('0.2B.7B (D-02A): cascades target-planner records, cleans cross-planner prerequisites and TestRecords, reconciles surviving lectures without resurrection, and keeps DailyPlan tombstones and taskHistory', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const { ws, p1Id, p2Id, examP1Id, subP1Id, subP1bId, subP2Id, chP1Id, chP1bId, chP2Id, lecP1Id, lecP2Id } = ctx;
+
+  const chP1Extra: Chapter = {
+    ...ws.chapters[0],
+    id: 'ch_p1_extra',
+    plannerId: p1Id,
+    subjectId: subP1Id,
+    title: 'Matrices P1',
+    prerequisiteIds: [],
+    updatedAt: '2026-12-01',
+  };
+  // Put surviving chapters BEFORE removed chapters to test order independence
+  const chSurvivingP1: Chapter = {
+    ...ws.chapters.find((c) => c.id === chP1bId)!,
+    prerequisiteIds: [chP1Id, 'ch_p1_extra'],
+    updatedAt: '2026-12-02',
+  };
+  const chSurvivingP2: Chapter = {
+    ...ws.chapters.find((c) => c.id === chP2Id)!,
+    prerequisiteIds: [chP1Id, 'ch_p1_extra'],
+    updatedAt: '2026-12-03',
+  };
+  const chUnchanged: Chapter = {
+    ...ws.chapters.find((c) => c.id === chP1bId)!,
+    id: 'ch_p1_unchanged',
+    prerequisiteIds: [],
+    updatedAt: '2026-12-04',
+  };
+  const chRemovedP1 = ws.chapters.find((c) => c.id === chP1Id)!;
+
+  // Surviving same-planner lecture (belongs to subP1bId / chP1bId)
+  const lecSurvivingP1: Lecture = {
+    ...ws.lectures.find((l) => l.id === lecP1Id)!,
+    id: 'lec_p1_surv',
+    plannerId: p1Id,
+    subjectId: subP1bId,
+    chapterId: chP1bId,
+    status: 'in_progress',
+    durationMinutes: 60,
+    watchedMinutes: 20,
+    resumePositionMinutes: 20,
+    updatedAt: '2026-12-05',
+  };
+  const lecRemovedP1 = ws.lectures.find((l) => l.id === lecP1Id)!;
+  const lecUnrelatedP2 = ws.lectures.find((l) => l.id === lecP2Id)!;
+
+  // Deleted same-planner lecture whose chapterId points to a removed chapter despite mismatched subjectId
+  const lecMismatchedSameP1: Lecture = {
+    ...lecRemovedP1,
+    id: 'lec_p1_mismatch_ch',
+    subjectId: subP1bId,
+    chapterId: chP1Id,
+  };
+
+  // Tasks:
+  // 1. Deleted task in subP1Id linked to lecRemovedP1
+  const tDelSub = makeLinkedTask('u_c03', 't_del_sub', p1Id, subP1Id, chP1Id, lecRemovedP1.id, 'pending', {
+    updatedAt: '2026-12-05',
+  });
+  // 2. Deleted task in subP1Id linked to surviving lecture lecSurvivingP1 (pending) -> remaining task is completed => lecSurvivingP1 reconciles to completed!
+  const tDelLinkedSurv = makeLinkedTask('u_c03', 't_del_surv_lec', p1Id, subP1Id, chP1Id, lecSurvivingP1.id, 'pending', {
+    updatedAt: '2026-12-05',
+  });
+  // 3. Surviving task linked to lecSurvivingP1 (completed)
+  const tSurvCompleted = makeLinkedTask('u_c03', 't_surv_done', p1Id, subP1bId, chP1bId, lecSurvivingP1.id, 'completed', {
+    estimatedMinutes: 60,
+    actualMinutes: 60,
+    updatedAt: '2026-12-05',
+  });
+  // 4. Unaffected task in P2
+  const tUnaffectedP2 = makeLinkedTask('u_c03', 't_p2_ok', p2Id, subP2Id, chP2Id, lecUnrelatedP2.id, 'pending', {
+    updatedAt: '2026-12-05',
+  });
+
+  const basePr: PracticeRecord = {
+    id: 'pr_p1_del',
+    userId: 'u_c03',
+    plannerId: p1Id,
+    subjectId: subP1Id,
+    chapterId: chP1Id,
+    title: 'DPP 1',
+    practiceType: 'dpp',
+    totalQuestions: 10,
+    attemptedQuestions: 10,
+    correctAnswers: 8,
+    incorrectAnswers: 2,
+    skippedQuestions: 0,
+    difficulty: 'medium',
+    status: 'completed',
+    createdAt: '2026-12-01',
+    updatedAt: '2026-12-01',
+  };
+  const prP1MismatchCh: PracticeRecord = {
+    ...basePr,
+    id: 'pr_p1_mismatch_ch',
+    subjectId: subP1bId,
+    chapterId: chP1Id,
+  };
+  const prP1Keep: PracticeRecord = {
+    ...basePr,
+    id: 'pr_p1_keep',
+    subjectId: subP1bId,
+    chapterId: chP1bId,
+  };
+
+  const baseRev: RevisionRecord = {
+    id: 'rev_p1_del',
+    userId: 'u_c03',
+    plannerId: p1Id,
+    subjectId: subP1Id,
+    chapterId: chP1Id,
+    topicTitle: 'Limits',
+    cycleNumber: 1,
+    intervalDays: 3,
+    dueDate: '2026-12-12',
+    status: 'pending',
+    createdAt: '2026-12-01',
+    updatedAt: '2026-12-01',
+  };
+  const revP1MismatchCh: RevisionRecord = {
+    ...baseRev,
+    id: 'rev_p1_mismatch_ch',
+    subjectId: subP1bId,
+    chapterId: chP1Id,
+  };
+  const revP1Keep: RevisionRecord = {
+    ...baseRev,
+    id: 'rev_p1_keep',
+    subjectId: subP1bId,
+    chapterId: chP1bId,
+  };
+
+  const testAffectedP1: TestRecord = {
+    ...ws.tests[0],
+    id: 'test_p1_multi',
+    plannerId: p1Id,
+    examProfileId: examP1Id,
+    subjectIds: [subP1Id, subP1bId],
+    chapterIds: [chP1Id, chP1bId, 'ch_p1_extra'],
+    obtainedMarks: 72,
+    maxMarks: 100,
+    auditHistory: [{ id: 'aud_1', editedAt: '2026-12-02T00:00:00.000Z', summary: 'Scored 72' }],
+    updatedAt: '2026-12-02',
+  };
+  const testAffectedP2: TestRecord = {
+    ...testAffectedP1,
+    id: 'test_p2_corrupt',
+    plannerId: p2Id,
+    examProfileId: ctx.examP2Id,
+    subjectIds: [subP1Id, subP2Id],
+    chapterIds: [chP1Id, chP2Id],
+    obtainedMarks: 88,
+    auditHistory: [{ id: 'aud_2', editedAt: '2026-12-03T00:00:00.000Z', summary: 'Scored 88' }],
+    updatedAt: '2026-12-03',
+  };
+  const testUnchanged: TestRecord = {
+    ...testAffectedP1,
+    id: 'test_unchanged',
+    plannerId: p1Id,
+    subjectIds: [subP1bId],
+    chapterIds: [chP1bId],
+    updatedAt: '2026-12-04',
+  };
+
+  const dp: DailyPlan = {
+    id: 'dp_sub_del',
+    userId: 'u_c03',
+    plannerId: p1Id,
+    date: '2026-12-10',
+    capacityMinutes: 300,
+    taskIds: ['t_del_sub', 't_del_surv_lec', 't_surv_done', 't_p2_ok'],
+    isLocked: false,
+    createdAt: '2026-12-10',
+    updatedAt: '2026-12-10',
+  };
+  const histEntry: TaskHistoryEntry = {
+    id: 'h_keep_sub',
+    userId: 'u_c03',
+    plannerId: p1Id,
+    taskId: 't_del_sub',
+    taskTitle: 'Task t_del_sub',
+    action: 'created',
+    toStatus: 'pending',
+    timestamp: '2026-12-10T00:00:00.000Z',
+  };
+
+  const state: StudyWorkspaceState = {
+    ...ws,
+    chapters: [chSurvivingP1, chSurvivingP2, chUnchanged, chRemovedP1, chP1Extra],
+    lectures: [lecSurvivingP1, lecRemovedP1, lecMismatchedSameP1, lecUnrelatedP2],
+    tasks: [tDelSub, tDelLinkedSurv, tSurvCompleted, tUnaffectedP2],
+    practiceRecords: [basePr, prP1MismatchCh, prP1Keep],
+    revisionRecords: [baseRev, revP1MismatchCh, revP1Keep],
+    tests: [testAffectedP1, testAffectedP2, testUnchanged],
+    dailyPlans: [dp],
+    taskHistory: [histEntry],
+  };
+  const snapshot = JSON.stringify(state);
+
+  const after = applyDeleteSubjectToWorkspace(state, subP1Id, '2026-12-29');
+
+  // Target subject & same-planner chapters removed
+  assert.equal(after.subjects.some((s) => s.id === subP1Id), false);
+  assert.equal(after.chapters.some((c) => c.id === chP1Id || c.id === 'ch_p1_extra'), false);
+
+  // Prerequisites cleaned across planners; unchanged chapter keeps exact ref
+  const nextChP1b = after.chapters.find((c) => c.id === chP1bId)!;
+  assert.deepEqual(nextChP1b.prerequisiteIds, []);
+  assert.equal(nextChP1b.updatedAt, '2026-12-29');
+  const nextChP2 = after.chapters.find((c) => c.id === chP2Id)!;
+  assert.deepEqual(nextChP2.prerequisiteIds, []);
+  assert.equal(nextChP2.updatedAt, '2026-12-29');
+  assert.strictEqual(after.chapters.find((c) => c.id === 'ch_p1_unchanged'), chUnchanged);
+
+  // Lectures cascaded and NOT resurrected; surviving lecture reconciled to completed per 0.2B.6
+  assert.equal(after.lectures.some((l) => l.id === lecRemovedP1.id), false);
+  assert.equal(after.lectures.some((l) => l.id === lecMismatchedSameP1.id), false);
+  const nextSurvLec = after.lectures.find((l) => l.id === lecSurvivingP1.id)!;
+  assert.equal(nextSurvLec.status, 'completed');
+  assert.equal(nextSurvLec.watchedMinutes, 60);
+  assert.equal(nextSurvLec.resumePositionMinutes, 60);
+  assert.equal(nextSurvLec.updatedAt, '2026-12-29');
+  assert.strictEqual(after.lectures.find((l) => l.id === lecUnrelatedP2.id), lecUnrelatedP2);
+
+  // Practice & Revision same-planner cascades (including mismatched chapterId)
+  assert.deepEqual(after.practiceRecords.map((p) => p.id), ['pr_p1_keep']);
+  assert.deepEqual(after.revisionRecords.map((r) => r.id), ['rev_p1_keep']);
+
+  // Unaffected tasks preserve exact ref
+  assert.strictEqual(after.tasks.find((t) => t.id === 't_surv_done'), tSurvCompleted);
+  assert.strictEqual(after.tasks.find((t) => t.id === 't_p2_ok'), tUnaffectedP2);
+
+  // TestRecords preserved across planners with deleted IDs stripped, scores & auditHistory intact
+  const nextTestP1 = after.tests.find((t) => t.id === 'test_p1_multi')!;
+  assert.deepEqual(nextTestP1.subjectIds, [subP1bId]);
+  assert.deepEqual(nextTestP1.chapterIds, [chP1bId]);
+  assert.equal(nextTestP1.obtainedMarks, 72);
+  assert.deepEqual(nextTestP1.auditHistory, testAffectedP1.auditHistory);
+  assert.equal(nextTestP1.updatedAt, '2026-12-29');
+
+  const nextTestP2 = after.tests.find((t) => t.id === 'test_p2_corrupt')!;
+  assert.deepEqual(nextTestP2.subjectIds, [subP2Id]);
+  assert.deepEqual(nextTestP2.chapterIds, [chP2Id]);
+  assert.equal(nextTestP2.obtainedMarks, 88);
+  assert.deepEqual(nextTestP2.auditHistory, testAffectedP2.auditHistory);
+  assert.equal(nextTestP2.updatedAt, '2026-12-29');
+
+  assert.strictEqual(after.tests.find((t) => t.id === 'test_unchanged'), testUnchanged);
+
+  // Subsequent mutations on previously blocked chapter/test succeed
+  const editedCh = updateChapterInWorkspace(after, chP1bId, { prerequisiteIds: [] }, '2026-12-30');
+  assert.notStrictEqual(editedCh, after);
+  assert.equal(editedCh.chapters.find((c) => c.id === chP1bId)!.updatedAt, '2026-12-30');
+
+  const editedTest = updateTestRecordInWorkspace(
+    after,
+    'test_p1_multi',
+    { subjectIds: [subP1bId], chapterIds: [chP1bId], examProfileId: examP1Id },
+    { auditId: 'aud_sub_edit', now: '2026-12-30' }
+  );
+  assert.notStrictEqual(editedTest, after);
+  assert.equal(editedTest.tests.find((t) => t.id === 'test_p1_multi')!.updatedAt, '2026-12-30');
+
+  // DailyPlan pruned & tombstones recorded only for cascade-deleted tasks; taskHistory untouched
+  assert.deepEqual(after.dailyPlans[0].taskIds, ['t_surv_done', 't_p2_ok']);
+  assert.deepEqual([...(after.dailyPlans[0].removedTaskIds ?? [])].sort(), ['t_del_sub', 't_del_surv_lec']);
+  assert.strictEqual(after.taskHistory, state.taskHistory);
+  assert.equal(JSON.stringify(state), snapshot);
+});
+
+test('0.2B.7B (D-02A + Amendment 01): preserves mismatched same-planner and foreign-planner StudyTasks with combined subjectId/chapterId/lectureId cleanup, preserves foreign-planner required-FK records, and supports 2-arg call', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const { ws, p1Id, p2Id, subP1Id, subP1bId, subP2Id, chP1Id, chP1bId, chP2Id, lecP1Id, lecP2Id } = ctx;
+
+  // Foreign-planner Chapter, Lecture, PracticeRecord, RevisionRecord with corrupted FKs -> MUST be preserved
+  const chForeignCorrupt: Chapter = {
+    ...ws.chapters.find((c) => c.id === chP2Id)!,
+    id: 'ch_p2_corrupt',
+    plannerId: p2Id,
+    subjectId: subP1Id,
+    prerequisiteIds: [chP1Id],
+    updatedAt: '2026-12-01',
+  };
+  const lecForeignCorrupt: Lecture = {
+    ...ws.lectures.find((l) => l.id === lecP2Id)!,
+    id: 'lec_p2_corrupt',
+    plannerId: p2Id,
+    subjectId: subP1Id,
+    chapterId: chP1Id,
+    status: 'in_progress',
+    updatedAt: '2026-12-01',
+  };
+  const prForeignCorrupt: PracticeRecord = {
+    id: 'pr_p2_corrupt',
+    userId: 'u_c03',
+    plannerId: p2Id,
+    subjectId: subP1Id,
+    chapterId: chP1Id,
+    title: 'Foreign Practice',
+    practiceType: 'pyq',
+    totalQuestions: 20,
+    attemptedQuestions: 10,
+    correctAnswers: 8,
+    incorrectAnswers: 2,
+    skippedQuestions: 0,
+    difficulty: 'hard',
+    status: 'pending',
+    createdAt: '2026-12-01',
+    updatedAt: '2026-12-01',
+  };
+  const revForeignCorrupt: RevisionRecord = {
+    id: 'rev_p2_corrupt',
+    userId: 'u_c03',
+    plannerId: p2Id,
+    subjectId: subP1Id,
+    chapterId: chP1Id,
+    topicTitle: 'Foreign Rev',
+    cycleNumber: 1,
+    intervalDays: 7,
+    dueDate: '2026-12-15',
+    status: 'pending',
+    createdAt: '2026-12-01',
+    updatedAt: '2026-12-01',
+  };
+
+  // Same-planner task pointing to subP1Id (deleted) & lecForeignCorrupt (foreign-planner!) must NOT reconcile lecForeignCorrupt
+  const tDelP1LinkingForeignLec = makeLinkedTask('u_c03', 't_p1_del_fk_lec', p1Id, subP1Id, chP1Id, lecForeignCorrupt.id, 'pending', {
+    updatedAt: '2026-12-05',
+  });
+  // Surviving same-planner mismatched task (subjectId !== subP1Id, chapterId = chP1Id, lectureId = lecP1Id)
+  const tSameMismatch = makeLinkedTask('u_c03', 't_same_mismatch', p1Id, subP1bId, chP1Id, lecP1Id, 'in_progress', {
+    estimatedMinutes: 75,
+    actualMinutes: 30,
+    date: '2026-12-11',
+    originalDate: '2026-12-09',
+    sequence: 3,
+    skipReason: undefined,
+    updatedAt: '2026-12-06',
+  });
+  // Surviving same-planner task with subjectId = undefined, chapterId = chP1Id
+  const tNoSub = {
+    ...makeLinkedTask('u_c03', 't_no_sub', p1Id, subP1bId, chP1Id, undefined, 'deferred', {
+      estimatedMinutes: 40,
+      actualMinutes: 10,
+      updatedAt: '2026-12-06',
+    }),
+    subjectId: undefined,
+  };
+  // Surviving foreign-planner task with corrupted subjectId ONLY (Amendment 01)
+  const tForeignSubOnly = makeLinkedTask('u_c03', 't_foreign_sub_only', p2Id, subP1Id, chP2Id, lecP2Id, 'completed', {
+    estimatedMinutes: 50,
+    actualMinutes: 50,
+    date: '2026-12-12',
+    originalDate: '2026-12-10',
+    sequence: 2,
+    updatedAt: '2026-12-07',
+  });
+  // Surviving foreign-planner task with ALL THREE corrupted refs (Amendment 01 combined update)
+  const tForeignAllThree = makeLinkedTask('u_c03', 't_foreign_all_three', p2Id, subP1Id, chP1Id, lecP1Id, 'skipped', {
+    estimatedMinutes: 45,
+    actualMinutes: 5,
+    date: '2026-12-13',
+    originalDate: '2026-12-11',
+    sequence: 4,
+    skipReason: 'Keep my skip note',
+    updatedAt: '2026-12-08',
+  });
+  // Surviving unaffected task
+  const tUnaffected = makeLinkedTask('u_c03', 't_unaffected', p1Id, subP1bId, chP1bId, undefined, 'pending', {
+    updatedAt: '2026-12-09',
+  });
+
+  const dp: DailyPlan = {
+    id: 'dp_amend01',
+    userId: 'u_c03',
+    plannerId: p2Id,
+    date: '2026-12-12',
+    capacityMinutes: 300,
+    taskIds: ['t_p1_del_fk_lec', 't_same_mismatch', 't_no_sub', 't_foreign_sub_only', 't_foreign_all_three', 't_unaffected'],
+    isLocked: false,
+    createdAt: '2026-12-12',
+    updatedAt: '2026-12-12',
+  };
+  const histEntry: TaskHistoryEntry = {
+    id: 'h_amend01',
+    userId: 'u_c03',
+    plannerId: p2Id,
+    taskId: 't_foreign_all_three',
+    taskTitle: 'Task t_foreign_all_three',
+    action: 'skipped',
+    fromStatus: 'pending',
+    toStatus: 'skipped',
+    reason: 'Keep my skip note',
+    timestamp: '2026-12-13T00:00:00.000Z',
+  };
+
+  const state: StudyWorkspaceState = {
+    ...ws,
+    chapters: [...ws.chapters, chForeignCorrupt],
+    lectures: [...ws.lectures, lecForeignCorrupt],
+    tasks: [tDelP1LinkingForeignLec, tSameMismatch, tNoSub, tForeignSubOnly, tForeignAllThree, tUnaffected],
+    practiceRecords: [prForeignCorrupt],
+    revisionRecords: [revForeignCorrupt],
+    dailyPlans: [dp],
+    taskHistory: [histEntry],
+  };
+
+  const after = applyDeleteSubjectToWorkspace(state, subP1Id, '2026-12-29');
+
+  // Foreign-planner required-FK records are preserved
+  const nextChForeign = after.chapters.find((c) => c.id === 'ch_p2_corrupt')!;
+  assert.ok(nextChForeign);
+  assert.deepEqual(nextChForeign.prerequisiteIds, []);
+  assert.equal(nextChForeign.updatedAt, '2026-12-29');
+  assert.strictEqual(after.lectures.find((l) => l.id === 'lec_p2_corrupt'), lecForeignCorrupt);
+  assert.strictEqual(after.practiceRecords.find((p) => p.id === 'pr_p2_corrupt'), prForeignCorrupt);
+  assert.strictEqual(after.revisionRecords.find((r) => r.id === 'rev_p2_corrupt'), revForeignCorrupt);
+
+  // Only target-planner task deleted
+  assert.equal(after.tasks.some((t) => t.id === 't_p1_del_fk_lec'), false);
+
+  // Mismatched same-planner task preserved; subjectId kept, chapterId/lectureId cleared
+  const nextSameMismatch = after.tasks.find((t) => t.id === 't_same_mismatch')!;
+  assert.equal(nextSameMismatch.subjectId, subP1bId);
+  assert.equal(nextSameMismatch.chapterId, undefined);
+  assert.equal(nextSameMismatch.lectureId, undefined);
+  assert.equal(nextSameMismatch.updatedAt, '2026-12-29');
+  assert.equal(nextSameMismatch.status, 'in_progress');
+  assert.equal(nextSameMismatch.estimatedMinutes, 75);
+  assert.equal(nextSameMismatch.actualMinutes, 30);
+  assert.equal(nextSameMismatch.date, '2026-12-11');
+  assert.equal(nextSameMismatch.originalDate, '2026-12-09');
+  assert.equal(nextSameMismatch.sequence, 3);
+
+  // subjectId: undefined task preserved with chapterId cleared
+  const nextNoSub = after.tasks.find((t) => t.id === 't_no_sub')!;
+  assert.equal(nextNoSub.subjectId, undefined);
+  assert.equal(nextNoSub.chapterId, undefined);
+  assert.equal(nextNoSub.status, 'deferred');
+  assert.equal(nextNoSub.updatedAt, '2026-12-29');
+
+  // Amendment 01: foreign-planner subject-only task clears ONLY subjectId
+  const nextForeignSubOnly = after.tasks.find((t) => t.id === 't_foreign_sub_only')!;
+  assert.equal(nextForeignSubOnly.subjectId, undefined);
+  assert.equal(nextForeignSubOnly.chapterId, chP2Id);
+  assert.equal(nextForeignSubOnly.lectureId, lecP2Id);
+  assert.equal(nextForeignSubOnly.status, 'completed');
+  assert.equal(nextForeignSubOnly.estimatedMinutes, 50);
+  assert.equal(nextForeignSubOnly.actualMinutes, 50);
+  assert.equal(nextForeignSubOnly.updatedAt, '2026-12-29');
+
+  // Amendment 01: foreign-planner all-three task clears all three in one update
+  const nextForeignAllThree = after.tasks.find((t) => t.id === 't_foreign_all_three')!;
+  assert.equal(nextForeignAllThree.subjectId, undefined);
+  assert.equal(nextForeignAllThree.chapterId, undefined);
+  assert.equal(nextForeignAllThree.lectureId, undefined);
+  assert.equal(nextForeignAllThree.status, 'skipped');
+  assert.equal(nextForeignAllThree.skipReason, 'Keep my skip note');
+  assert.equal(nextForeignAllThree.estimatedMinutes, 45);
+  assert.equal(nextForeignAllThree.actualMinutes, 5);
+  assert.equal(nextForeignAllThree.sequence, 4);
+  assert.equal(nextForeignAllThree.updatedAt, '2026-12-29');
+
+  // Unaffected task keeps exact ref
+  assert.strictEqual(after.tasks.find((t) => t.id === 't_unaffected'), tUnaffected);
+
+  // DailyPlan tombstones ONLY for cascade-deleted task; preserved tasks stay in taskIds; taskHistory untouched
+  assert.deepEqual(after.dailyPlans[0].taskIds, [
+    't_same_mismatch',
+    't_no_sub',
+    't_foreign_sub_only',
+    't_foreign_all_three',
+    't_unaffected',
+  ]);
+  assert.deepEqual(after.dailyPlans[0].removedTaskIds, ['t_p1_del_fk_lec']);
+  assert.strictEqual(after.taskHistory, state.taskHistory);
+
+  // 2-arg backward compatibility: clears FKs without throwing or blanking existing updatedAt
+  const afterTwoArg = applyDeleteSubjectToWorkspace(state, subP1Id);
+  const twoArgForeign = afterTwoArg.tasks.find((t) => t.id === 't_foreign_all_three')!;
+  assert.equal(twoArgForeign.subjectId, undefined);
+  assert.equal(twoArgForeign.chapterId, undefined);
+  assert.equal(twoArgForeign.lectureId, undefined);
+  assert.equal(twoArgForeign.updatedAt, '2026-12-08');
+});
+
+test('0.2B.7B (Amendment 01): cleared subjectId/chapterId/lectureId on surviving StudyTask syncs cleanly and hydrates back as undefined', async () => {
+  const sim = new RulesEnforcingSim();
+  const transport = sim.createTransport();
+  const runtime = createWorkspaceSyncRuntime();
+  const storage = new InMemoryStorage();
+  const uid = 'u_c03';
+  sim.currentAuth = { uid, emailVerified: true };
+
+  const ctx = buildTwoPlannerWorkspace();
+  const tForeignCorrupt = makeLinkedTask(uid, 't_sync_foreign', ctx.p2Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'in_progress', {
+    updatedAt: '2026-12-08',
+  });
+  const initial: StudyWorkspaceState = {
+    ...ctx.ws,
+    tasks: [tForeignCorrupt],
+  };
+
+  await syncWorkspaceWithRuntime(uid, initial, transport, runtime, SIM_SENTINELS, storage);
+
+  const deleted = applyDeleteSubjectToWorkspace(initial, ctx.subP1Id, '2026-12-29');
+  const clearedTask = deleted.tasks.find((t) => t.id === 't_sync_foreign')!;
+  assert.equal(clearedTask.subjectId, undefined);
+  assert.equal(clearedTask.chapterId, undefined);
+  assert.equal(clearedTask.lectureId, undefined);
+
+  reconcilePendingDeletionsFromState(uid, initial, deleted, runtime.tracker, storage);
+  await syncWorkspaceWithRuntime(uid, deleted, transport, runtime, SIM_SENTINELS, storage);
+
+  const rawStoredTask = sim.docs.get(`users/${uid}/tasks/t_sync_foreign`);
+  assert.ok(rawStoredTask);
+  assert.equal(rawStoredTask.subjectId, '');
+  assert.equal(rawStoredTask.chapterId, '');
+  assert.equal(rawStoredTask.lectureId, '');
+
+  const freshRuntime = createWorkspaceSyncRuntime();
+  const loaded = await loadCloudWorkspaceCore(uid, transport, freshRuntime.tracker);
+  assert.ok(loaded && loaded.tasks);
+  const hydratedTask = loaded.tasks.find((t) => t.id === 't_sync_foreign')!;
+  assert.equal(hydratedTask.subjectId, undefined);
+  assert.equal(hydratedTask.chapterId, undefined);
+  assert.equal(hydratedTask.lectureId, undefined);
+  assert.equal(hydratedTask.status, 'in_progress');
+});
+
+test('0.2B.7B (D-02B): applyDeleteChapterToWorkspace returns exact prev reference when chapterId is missing', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const snapshot = JSON.stringify(ctx.ws);
+
+  const after = applyDeleteChapterToWorkspace(ctx.ws, 'ch_does_not_exist', '2026-12-29');
+  assert.strictEqual(after, ctx.ws);
+  assert.equal(JSON.stringify(ctx.ws), snapshot);
+});
+
+test('0.2B.7B (D-02B): cascades target-planner records, cleans cross-planner prerequisites and TestRecords, preserves foreign-planner records, clears dangling task refs, and reconciles surviving lectures without resurrection', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const { ws, p1Id, p2Id, examP1Id, examP2Id, subP1Id, subP1bId, subP2Id, chP1Id, chP1bId, chP2Id, lecP1Id, lecP2Id } = ctx;
+
+  const chSurvP1: Chapter = {
+    ...ws.chapters.find((c) => c.id === chP1bId)!,
+    prerequisiteIds: [chP1Id],
+    updatedAt: '2026-12-02',
+  };
+  const chSurvP2: Chapter = {
+    ...ws.chapters.find((c) => c.id === chP2Id)!,
+    prerequisiteIds: [chP1Id],
+    updatedAt: '2026-12-03',
+  };
+  const chUnchanged: Chapter = {
+    ...ws.chapters.find((c) => c.id === chP1bId)!,
+    id: 'ch_p1_keep_ref',
+    prerequisiteIds: [],
+    updatedAt: '2026-12-04',
+  };
+  const chRemoved = ws.chapters.find((c) => c.id === chP1Id)!;
+
+  const lecRemoved = ws.lectures.find((l) => l.id === lecP1Id)!;
+  const lecSurvivingP1: Lecture = {
+    ...lecRemoved,
+    id: 'lec_p1_surv_ch',
+    subjectId: subP1bId,
+    chapterId: chP1bId,
+    status: 'in_progress',
+    durationMinutes: 60,
+    watchedMinutes: 15,
+    resumePositionMinutes: 15,
+    updatedAt: '2026-12-05',
+  };
+  const lecForeignCorrupt: Lecture = {
+    ...ws.lectures.find((l) => l.id === lecP2Id)!,
+    id: 'lec_p2_ch_corrupt',
+    plannerId: p2Id,
+    subjectId: subP2Id,
+    chapterId: chP1Id,
+    status: 'not_started',
+    updatedAt: '2026-12-05',
+  };
+  const lecUnrelatedP2 = ws.lectures.find((l) => l.id === lecP2Id)!;
+
+  // Target-planner task linked to surviving lecture (reconciles lecSurvivingP1 to completed when deleted)
+  const tDelP1 = makeLinkedTask('u_c03', 't_del_ch_p1', p1Id, subP1Id, chP1Id, lecSurvivingP1.id, 'pending', {
+    updatedAt: '2026-12-05',
+  });
+  const tSurvCompleted = makeLinkedTask('u_c03', 't_surv_ch_done', p1Id, subP1bId, chP1bId, lecSurvivingP1.id, 'completed', {
+    estimatedMinutes: 60,
+    actualMinutes: 60,
+    updatedAt: '2026-12-05',
+  });
+  // Foreign-planner task referencing deleted chapterId and deleted lectureId -> MUST be preserved & cleared
+  const tForeignCorrupt = makeLinkedTask('u_c03', 't_foreign_ch_corrupt', p2Id, subP2Id, chP1Id, lecRemoved.id, 'in_progress', {
+    estimatedMinutes: 45,
+    actualMinutes: 20,
+    date: '2026-12-14',
+    originalDate: '2026-12-12',
+    sequence: 1,
+    updatedAt: '2026-12-06',
+  });
+  const tUnaffected = makeLinkedTask('u_c03', 't_ch_unaffected', p2Id, subP2Id, chP2Id, lecUnrelatedP2.id, 'pending', {
+    updatedAt: '2026-12-06',
+  });
+
+  const prDelP1: PracticeRecord = {
+    id: 'pr_ch_del',
+    userId: 'u_c03',
+    plannerId: p1Id,
+    subjectId: subP1Id,
+    chapterId: chP1Id,
+    title: 'Chapter DPP',
+    practiceType: 'dpp',
+    totalQuestions: 10,
+    attemptedQuestions: 5,
+    correctAnswers: 4,
+    incorrectAnswers: 1,
+    skippedQuestions: 0,
+    difficulty: 'easy',
+    status: 'pending',
+    createdAt: '2026-12-01',
+    updatedAt: '2026-12-01',
+  };
+  const prForeignCorrupt: PracticeRecord = {
+    ...prDelP1,
+    id: 'pr_ch_foreign',
+    plannerId: p2Id,
+    subjectId: subP2Id,
+  };
+  const revDelP1: RevisionRecord = {
+    id: 'rev_ch_del',
+    userId: 'u_c03',
+    plannerId: p1Id,
+    subjectId: subP1Id,
+    chapterId: chP1Id,
+    topicTitle: 'Ch Rev',
+    cycleNumber: 1,
+    intervalDays: 3,
+    dueDate: '2026-12-12',
+    status: 'pending',
+    createdAt: '2026-12-01',
+    updatedAt: '2026-12-01',
+  };
+  const revForeignCorrupt: RevisionRecord = {
+    ...revDelP1,
+    id: 'rev_ch_foreign',
+    plannerId: p2Id,
+    subjectId: subP2Id,
+  };
+
+  const testP1: TestRecord = {
+    ...ws.tests[0],
+    id: 'test_ch_p1',
+    plannerId: p1Id,
+    examProfileId: examP1Id,
+    subjectIds: [subP1Id],
+    chapterIds: [chP1Id, chP1bId],
+    obtainedMarks: 65,
+    auditHistory: [{ id: 'aud_ch_1', editedAt: '2026-12-02T00:00:00.000Z', summary: 'Scored 65' }],
+    updatedAt: '2026-12-02',
+  };
+  const testP2: TestRecord = {
+    ...testP1,
+    id: 'test_ch_p2',
+    plannerId: p2Id,
+    examProfileId: examP2Id,
+    subjectIds: [subP2Id],
+    chapterIds: [chP1Id, chP2Id],
+    obtainedMarks: 91,
+    auditHistory: [{ id: 'aud_ch_2', editedAt: '2026-12-03T00:00:00.000Z', summary: 'Scored 91' }],
+    updatedAt: '2026-12-03',
+  };
+  const testUnchanged: TestRecord = {
+    ...testP1,
+    id: 'test_ch_keep',
+    chapterIds: [chP1bId],
+    updatedAt: '2026-12-04',
+  };
+
+  const dp: DailyPlan = {
+    id: 'dp_ch_del',
+    userId: 'u_c03',
+    plannerId: p1Id,
+    date: '2026-12-10',
+    capacityMinutes: 300,
+    taskIds: ['t_del_ch_p1', 't_surv_ch_done', 't_foreign_ch_corrupt', 't_ch_unaffected'],
+    isLocked: false,
+    createdAt: '2026-12-10',
+    updatedAt: '2026-12-10',
+  };
+  const histEntry: TaskHistoryEntry = {
+    id: 'h_ch_keep',
+    userId: 'u_c03',
+    plannerId: p1Id,
+    taskId: 't_del_ch_p1',
+    taskTitle: 'Task t_del_ch_p1',
+    action: 'created',
+    toStatus: 'pending',
+    timestamp: '2026-12-10T00:00:00.000Z',
+  };
+
+  const state: StudyWorkspaceState = {
+    ...ws,
+    chapters: [chSurvP1, chSurvP2, chUnchanged, chRemoved],
+    lectures: [lecRemoved, lecSurvivingP1, lecForeignCorrupt, lecUnrelatedP2],
+    tasks: [tDelP1, tSurvCompleted, tForeignCorrupt, tUnaffected],
+    practiceRecords: [prDelP1, prForeignCorrupt],
+    revisionRecords: [revDelP1, revForeignCorrupt],
+    tests: [testP1, testP2, testUnchanged],
+    dailyPlans: [dp],
+    taskHistory: [histEntry],
+  };
+  const snapshot = JSON.stringify(state);
+
+  const after = applyDeleteChapterToWorkspace(state, chP1Id, '2026-12-29');
+
+  // Target chapter removed; prerequisites cleaned across planners; unchanged keeps exact ref
+  assert.equal(after.chapters.some((c) => c.id === chP1Id), false);
+  assert.deepEqual(after.chapters.find((c) => c.id === chP1bId)!.prerequisiteIds, []);
+  assert.equal(after.chapters.find((c) => c.id === chP1bId)!.updatedAt, '2026-12-29');
+  assert.deepEqual(after.chapters.find((c) => c.id === chP2Id)!.prerequisiteIds, []);
+  assert.equal(after.chapters.find((c) => c.id === chP2Id)!.updatedAt, '2026-12-29');
+  assert.strictEqual(after.chapters.find((c) => c.id === 'ch_p1_keep_ref'), chUnchanged);
+
+  // Target-planner lecture deleted (not resurrected); foreign-planner preserved; surviving reconciled
+  assert.equal(after.lectures.some((l) => l.id === lecRemoved.id), false);
+  assert.strictEqual(after.lectures.find((l) => l.id === 'lec_p2_ch_corrupt'), lecForeignCorrupt);
+  assert.strictEqual(after.lectures.find((l) => l.id === lecUnrelatedP2.id), lecUnrelatedP2);
+  const nextSurvLec = after.lectures.find((l) => l.id === 'lec_p1_surv_ch')!;
+  assert.equal(nextSurvLec.status, 'completed');
+  assert.equal(nextSurvLec.watchedMinutes, 60);
+  assert.equal(nextSurvLec.updatedAt, '2026-12-29');
+
+  // Target-planner practice/revision deleted; foreign-planner preserved
+  assert.deepEqual(after.practiceRecords.map((p) => p.id), ['pr_ch_foreign']);
+  assert.strictEqual(after.practiceRecords[0], prForeignCorrupt);
+  assert.deepEqual(after.revisionRecords.map((r) => r.id), ['rev_ch_foreign']);
+  assert.strictEqual(after.revisionRecords[0], revForeignCorrupt);
+
+  // Foreign-planner task preserved with chapterId & lectureId cleared; unaffected keeps exact ref
+  assert.equal(after.tasks.some((t) => t.id === 't_del_ch_p1'), false);
+  const nextForeignTask = after.tasks.find((t) => t.id === 't_foreign_ch_corrupt')!;
+  assert.equal(nextForeignTask.subjectId, subP2Id);
+  assert.equal(nextForeignTask.chapterId, undefined);
+  assert.equal(nextForeignTask.lectureId, undefined);
+  assert.equal(nextForeignTask.status, 'in_progress');
+  assert.equal(nextForeignTask.estimatedMinutes, 45);
+  assert.equal(nextForeignTask.actualMinutes, 20);
+  assert.equal(nextForeignTask.date, '2026-12-14');
+  assert.equal(nextForeignTask.originalDate, '2026-12-12');
+  assert.equal(nextForeignTask.sequence, 1);
+  assert.equal(nextForeignTask.updatedAt, '2026-12-29');
+  assert.strictEqual(after.tasks.find((t) => t.id === 't_surv_ch_done'), tSurvCompleted);
+  assert.strictEqual(after.tasks.find((t) => t.id === 't_ch_unaffected'), tUnaffected);
+
+  // TestRecords preserved across planners with deleted chapterId stripped
+  const nextTestP1 = after.tests.find((t) => t.id === 'test_ch_p1')!;
+  assert.deepEqual(nextTestP1.chapterIds, [chP1bId]);
+  assert.equal(nextTestP1.obtainedMarks, 65);
+  assert.deepEqual(nextTestP1.auditHistory, testP1.auditHistory);
+  assert.equal(nextTestP1.updatedAt, '2026-12-29');
+
+  const nextTestP2 = after.tests.find((t) => t.id === 'test_ch_p2')!;
+  assert.deepEqual(nextTestP2.chapterIds, [chP2Id]);
+  assert.equal(nextTestP2.obtainedMarks, 91);
+  assert.deepEqual(nextTestP2.auditHistory, testP2.auditHistory);
+  assert.equal(nextTestP2.updatedAt, '2026-12-29');
+
+  assert.strictEqual(after.tests.find((t) => t.id === 'test_ch_keep'), testUnchanged);
+
+  // Subsequent updateTestRecordInWorkspace succeeds
+  const editedTest = updateTestRecordInWorkspace(
+    after,
+    'test_ch_p1',
+    { chapterIds: [chP1bId], subjectIds: [subP1Id], examProfileId: examP1Id },
+    { auditId: 'aud_ch_edit', now: '2026-12-30' }
+  );
+  assert.notStrictEqual(editedTest, after);
+  assert.equal(editedTest.tests.find((t) => t.id === 'test_ch_p1')!.updatedAt, '2026-12-30');
+
+  // DailyPlan tombstones only for cascade-deleted task; taskHistory untouched
+  assert.deepEqual(after.dailyPlans[0].taskIds, ['t_surv_ch_done', 't_foreign_ch_corrupt', 't_ch_unaffected']);
+  assert.deepEqual(after.dailyPlans[0].removedTaskIds, ['t_del_ch_p1']);
+  assert.strictEqual(after.taskHistory, state.taskHistory);
+  assert.equal(JSON.stringify(state), snapshot);
+});
+

@@ -988,7 +988,8 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const deleteSubject = useCallback((subjectId: string) => {
-    controller.update((prev) => applyDeleteSubjectToWorkspace(prev, subjectId));
+    const now = getTodayLocalStr();
+    controller.update((prev) => applyDeleteSubjectToWorkspace(prev, subjectId, now));
   }, [controller]);
 
   const addChapter = useCallback(

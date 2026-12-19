@@ -1327,20 +1327,171 @@ export function applyDeleteLectureToWorkspace(
 
 export function applyDeleteSubjectToWorkspace(
   prev: StudyWorkspaceState,
-  subjectId: string
+  subjectId: string,
+  now?: string
 ): StudyWorkspaceState {
-  const removedTaskIds = prev.tasks
-    .filter((t) => t.subjectId === subjectId)
-    .map((t) => t.id);
+  const targetSubject = prev.subjects.find((s) => s.id === subjectId);
+  if (!targetSubject) {
+    return prev;
+  }
+  const targetPlannerId = targetSubject.plannerId;
+  const nextSubjects = prev.subjects.filter((s) => s.id !== subjectId);
+
+  const removedChapterIds = new Set<string>();
+  const survivingChapters: Chapter[] = [];
+  let chaptersChanged = false;
+  for (const c of prev.chapters) {
+    if (c.plannerId === targetPlannerId && c.subjectId === subjectId) {
+      removedChapterIds.add(c.id);
+      chaptersChanged = true;
+    } else {
+      survivingChapters.push(c);
+    }
+  }
+
+  let nextChapters = survivingChapters;
+  if (removedChapterIds.size > 0) {
+    let prereqsChanged = false;
+    const cleanedChapters = survivingChapters.map((c) => {
+      if (!c.prerequisiteIds.some((id) => removedChapterIds.has(id))) {
+        return c;
+      }
+      prereqsChanged = true;
+      return {
+        ...c,
+        prerequisiteIds: c.prerequisiteIds.filter((id) => !removedChapterIds.has(id)),
+        updatedAt: now ?? c.updatedAt,
+      };
+    });
+    if (prereqsChanged) {
+      chaptersChanged = true;
+      nextChapters = cleanedChapters;
+    }
+  }
+
+  const removedLectureIds = new Set<string>();
+  const survivingSamePlannerLectureIds = new Set<string>();
+  const survivingLectures: Lecture[] = [];
+  let lecturesRemoved = false;
+  for (const l of prev.lectures) {
+    if (
+      l.plannerId === targetPlannerId &&
+      (l.subjectId === subjectId || removedChapterIds.has(l.chapterId))
+    ) {
+      removedLectureIds.add(l.id);
+      lecturesRemoved = true;
+    } else {
+      survivingLectures.push(l);
+      if (l.plannerId === targetPlannerId) {
+        survivingSamePlannerLectureIds.add(l.id);
+      }
+    }
+  }
+
+  const removedTaskIds: string[] = [];
+  const affectedSurvivingLectureIds = new Set<string>();
+  const nextTasks: StudyTask[] = [];
+  let tasksChanged = false;
+  for (const t of prev.tasks) {
+    if (t.plannerId === targetPlannerId && t.subjectId === subjectId) {
+      removedTaskIds.push(t.id);
+      tasksChanged = true;
+      if (t.lectureId && survivingSamePlannerLectureIds.has(t.lectureId)) {
+        affectedSurvivingLectureIds.add(t.lectureId);
+      }
+    } else {
+      const clearSubject = t.subjectId === subjectId;
+      const clearChapter = Boolean(t.chapterId && removedChapterIds.has(t.chapterId));
+      const clearLecture = Boolean(t.lectureId && removedLectureIds.has(t.lectureId));
+      if (clearSubject || clearChapter || clearLecture) {
+        tasksChanged = true;
+        nextTasks.push({
+          ...t,
+          ...(clearSubject ? { subjectId: undefined } : {}),
+          ...(clearChapter ? { chapterId: undefined } : {}),
+          ...(clearLecture ? { lectureId: undefined } : {}),
+          updatedAt: now ?? t.updatedAt,
+        });
+      } else {
+        nextTasks.push(t);
+      }
+    }
+  }
+
+  const nextDailyPlans =
+    removedTaskIds.length > 0
+      ? removeTaskIdsFromDailyPlans(prev.dailyPlans, removedTaskIds)
+      : prev.dailyPlans;
+
+  const filteredPractice = prev.practiceRecords.filter(
+    (p) =>
+      !(
+        p.plannerId === targetPlannerId &&
+        (p.subjectId === subjectId || removedChapterIds.has(p.chapterId))
+      )
+  );
+  const nextPracticeRecords =
+    filteredPractice.length === prev.practiceRecords.length
+      ? prev.practiceRecords
+      : filteredPractice;
+
+  const filteredRevisions = prev.revisionRecords.filter(
+    (r) =>
+      !(
+        r.plannerId === targetPlannerId &&
+        (r.subjectId === subjectId || removedChapterIds.has(r.chapterId))
+      )
+  );
+  const nextRevisionRecords =
+    filteredRevisions.length === prev.revisionRecords.length
+      ? prev.revisionRecords
+      : filteredRevisions;
+
+  let testsChanged = false;
+  const nextTests = prev.tests.map((test) => {
+    const hasDeletedSubject = test.subjectIds.includes(subjectId);
+    const hasDeletedChapter =
+      removedChapterIds.size > 0 &&
+      test.chapterIds.some((id) => removedChapterIds.has(id));
+    if (!hasDeletedSubject && !hasDeletedChapter) {
+      return test;
+    }
+    testsChanged = true;
+    return {
+      ...test,
+      subjectIds: hasDeletedSubject
+        ? test.subjectIds.filter((id) => id !== subjectId)
+        : test.subjectIds,
+      chapterIds: hasDeletedChapter
+        ? test.chapterIds.filter((id) => !removedChapterIds.has(id))
+        : test.chapterIds,
+      updatedAt: now ?? test.updatedAt,
+    };
+  });
+
+  const finalTasks = tasksChanged ? nextTasks : prev.tasks;
+  const baseLectures = lecturesRemoved ? survivingLectures : prev.lectures;
+  const nextLectures =
+    affectedSurvivingLectureIds.size > 0
+      ? reconcileLecturesForIds(
+          { ...prev, lectures: baseLectures },
+          finalTasks,
+          affectedSurvivingLectureIds,
+          now ?? targetSubject.updatedAt ?? '',
+          'task_sync'
+        )
+      : baseLectures;
+
   return {
     ...prev,
-    subjects: prev.subjects.filter((s) => s.id !== subjectId),
-    chapters: prev.chapters.filter((c) => c.subjectId !== subjectId),
-    lectures: prev.lectures.filter((l) => l.subjectId !== subjectId),
-    tasks: prev.tasks.filter((t) => t.subjectId !== subjectId),
-    dailyPlans: removeTaskIdsFromDailyPlans(prev.dailyPlans, removedTaskIds),
-    practiceRecords: prev.practiceRecords.filter((p) => p.subjectId !== subjectId),
-    revisionRecords: prev.revisionRecords.filter((r) => r.subjectId !== subjectId),
+    subjects: nextSubjects,
+    chapters: chaptersChanged ? nextChapters : prev.chapters,
+    lectures: nextLectures,
+    tasks: finalTasks,
+    dailyPlans: nextDailyPlans,
+    practiceRecords: nextPracticeRecords,
+    revisionRecords: nextRevisionRecords,
+    tests: testsChanged ? nextTests : prev.tests,
   };
 }
 
@@ -1349,27 +1500,128 @@ export function applyDeleteChapterToWorkspace(
   chapterId: string,
   now: string
 ): StudyWorkspaceState {
-  const removedTaskIds = prev.tasks
-    .filter((t) => t.chapterId === chapterId)
-    .map((t) => t.id);
+  const targetChapter = prev.chapters.find((c) => c.id === chapterId);
+  if (!targetChapter) {
+    return prev;
+  }
+  const targetPlannerId = targetChapter.plannerId;
+
+  const nextChapters: Chapter[] = [];
+  for (const c of prev.chapters) {
+    if (c.id === chapterId) {
+      continue;
+    }
+    if (c.prerequisiteIds.includes(chapterId)) {
+      nextChapters.push({
+        ...c,
+        prerequisiteIds: c.prerequisiteIds.filter((id) => id !== chapterId),
+        updatedAt: now,
+      });
+    } else {
+      nextChapters.push(c);
+    }
+  }
+
+  const removedLectureIds = new Set<string>();
+  const survivingSamePlannerLectureIds = new Set<string>();
+  const survivingLectures: Lecture[] = [];
+  let lecturesRemoved = false;
+  for (const l of prev.lectures) {
+    if (l.plannerId === targetPlannerId && l.chapterId === chapterId) {
+      removedLectureIds.add(l.id);
+      lecturesRemoved = true;
+    } else {
+      survivingLectures.push(l);
+      if (l.plannerId === targetPlannerId) {
+        survivingSamePlannerLectureIds.add(l.id);
+      }
+    }
+  }
+
+  const removedTaskIds: string[] = [];
+  const affectedSurvivingLectureIds = new Set<string>();
+  const nextTasks: StudyTask[] = [];
+  let tasksChanged = false;
+  for (const t of prev.tasks) {
+    if (t.plannerId === targetPlannerId && t.chapterId === chapterId) {
+      removedTaskIds.push(t.id);
+      tasksChanged = true;
+      if (t.lectureId && survivingSamePlannerLectureIds.has(t.lectureId)) {
+        affectedSurvivingLectureIds.add(t.lectureId);
+      }
+    } else {
+      const clearChapter = t.chapterId === chapterId;
+      const clearLecture = Boolean(t.lectureId && removedLectureIds.has(t.lectureId));
+      if (clearChapter || clearLecture) {
+        tasksChanged = true;
+        nextTasks.push({
+          ...t,
+          ...(clearChapter ? { chapterId: undefined } : {}),
+          ...(clearLecture ? { lectureId: undefined } : {}),
+          updatedAt: now,
+        });
+      } else {
+        nextTasks.push(t);
+      }
+    }
+  }
+
+  const nextDailyPlans =
+    removedTaskIds.length > 0
+      ? removeTaskIdsFromDailyPlans(prev.dailyPlans, removedTaskIds)
+      : prev.dailyPlans;
+
+  const filteredPractice = prev.practiceRecords.filter(
+    (p) => !(p.plannerId === targetPlannerId && p.chapterId === chapterId)
+  );
+  const nextPracticeRecords =
+    filteredPractice.length === prev.practiceRecords.length
+      ? prev.practiceRecords
+      : filteredPractice;
+
+  const filteredRevisions = prev.revisionRecords.filter(
+    (r) => !(r.plannerId === targetPlannerId && r.chapterId === chapterId)
+  );
+  const nextRevisionRecords =
+    filteredRevisions.length === prev.revisionRecords.length
+      ? prev.revisionRecords
+      : filteredRevisions;
+
+  let testsChanged = false;
+  const nextTests = prev.tests.map((test) => {
+    if (!test.chapterIds.includes(chapterId)) {
+      return test;
+    }
+    testsChanged = true;
+    return {
+      ...test,
+      chapterIds: test.chapterIds.filter((id) => id !== chapterId),
+      updatedAt: now,
+    };
+  });
+
+  const finalTasks = tasksChanged ? nextTasks : prev.tasks;
+  const baseLectures = lecturesRemoved ? survivingLectures : prev.lectures;
+  const nextLectures =
+    affectedSurvivingLectureIds.size > 0
+      ? reconcileLecturesForIds(
+          { ...prev, lectures: baseLectures },
+          finalTasks,
+          affectedSurvivingLectureIds,
+          now,
+          'task_sync'
+        )
+      : baseLectures;
+
   return {
     ...prev,
-    chapters: prev.chapters
-      .filter((c) => c.id !== chapterId)
-      .map((c) =>
-        c.prerequisiteIds.includes(chapterId)
-          ? {
-              ...c,
-              prerequisiteIds: c.prerequisiteIds.filter((id) => id !== chapterId),
-              updatedAt: now,
-            }
-          : c
-      ),
-    lectures: prev.lectures.filter((l) => l.chapterId !== chapterId),
-    tasks: prev.tasks.filter((t) => t.chapterId !== chapterId),
-    dailyPlans: removeTaskIdsFromDailyPlans(prev.dailyPlans, removedTaskIds),
-    practiceRecords: prev.practiceRecords.filter((p) => p.chapterId !== chapterId),
-    revisionRecords: prev.revisionRecords.filter((r) => r.chapterId !== chapterId),
+    chapters: nextChapters,
+    lectures: nextLectures,
+    tasks: finalTasks,
+    dailyPlans: nextDailyPlans,
+    practiceRecords: nextPracticeRecords,
+    revisionRecords: nextRevisionRecords,
+    tests: testsChanged ? nextTests : prev.tests,
   };
 }
 
