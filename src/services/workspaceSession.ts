@@ -45,6 +45,7 @@ import {
   normalizeWorkspaceOwnership,
   removeTaskIdsFromDailyPlans,
   sameStringList,
+  sanitizeId,
   SUBCOLLECTIONS,
   syncWorkspaceToCloudCore,
   validateAndNormalizeImportedWorkspace,
@@ -979,16 +980,22 @@ export function allocateUniqueHistoryId(
   usedIds: Set<string>,
   fallbackCounter: { value: number }
 ): string {
-  const rawBase = clampText((createHistId() || 'hist').trim(), MAX_HISTORY_ID_LEN) || 'hist';
-  if (!usedIds.has(rawBase)) {
+  const sanitizedUsed = new Set<string>();
+  for (const existing of usedIds) {
+    sanitizedUsed.add(sanitizeId(existing));
+  }
+
+  const trimmed = String(createHistId() ?? '').trim();
+  const rawBase = sanitizeId(trimmed || 'hist');
+  if (!sanitizedUsed.has(rawBase)) {
     usedIds.add(rawBase);
     return rawBase;
   }
   while (true) {
     const suffix = `_${++fallbackCounter.value}`;
     const maxBaseLen = Math.max(1, MAX_HISTORY_ID_LEN - suffix.length);
-    const candidate = `${rawBase.slice(0, maxBaseLen)}${suffix}`;
-    if (!usedIds.has(candidate)) {
+    const candidate = sanitizeId(`${rawBase.slice(0, maxBaseLen)}${suffix}`);
+    if (!sanitizedUsed.has(candidate)) {
       usedIds.add(candidate);
       return candidate;
     }
@@ -1227,7 +1234,7 @@ export function transitionTaskStatusInWorkspace(
   const nextTasks = prev.tasks.slice();
   nextTasks[index] = nextTask;
 
-  const usedIds = new Set(prev.taskHistory.map((h) => h.id));
+  const usedIds = new Set(prev.taskHistory.map((h) => sanitizeId(h.id)));
   const fallbackCounter = { value: 0 };
   const entryId = allocateUniqueHistoryId(() => meta.histId, usedIds, fallbackCounter);
   const clampedReason =
@@ -2168,7 +2175,7 @@ export function updateLectureInWorkspace(
   let fallbackSeq = 0;
   const createHistId =
     opts?.createHistId ?? (() => `hist_${now}_${existing.id}_${++fallbackSeq}`);
-  const usedIds = new Set(prev.taskHistory.map((h) => h.id));
+  const usedIds = new Set(prev.taskHistory.map((h) => sanitizeId(h.id)));
   const fallbackCounter = { value: 0 };
   const histTimestamp = opts?.timestamp ?? new Date().toISOString();
 
@@ -2241,6 +2248,10 @@ export function addTaskToWorkspace(
     ? reconcileLecturesForIds(prev, nextTasks, [input.lectureId], meta.now, 'task_sync')
     : prev.lectures;
 
+  const usedIds = new Set(prev.taskHistory.map((h) => sanitizeId(h.id)));
+  const fallbackCounter = { value: 0 };
+  const entryId = allocateUniqueHistoryId(() => meta.histId, usedIds, fallbackCounter);
+
   return {
     ok: true,
     nextState: {
@@ -2249,7 +2260,7 @@ export function addTaskToWorkspace(
       lectures: nextLectures,
       taskHistory: [
         {
-          id: meta.histId,
+          id: entryId,
           userId: prev.profile.userId,
           plannerId: input.plannerId,
           taskId: meta.id,
@@ -2603,6 +2614,8 @@ export function applyBacklogRecoveryToWorkspace(
   }
 
   const histTimestamp = timestamp ?? new Date().toISOString();
+  const usedIds = new Set(prev.taskHistory.map((h) => sanitizeId(h.id)));
+  const fallbackCounter = { value: 0 };
   const newHist: TaskHistoryEntry[] = [];
   const recoveredLectureIds = new Set<string>();
   const nextTasks = prev.tasks.map((t) => {
@@ -2612,7 +2625,7 @@ export function applyBacklogRecoveryToWorkspace(
       recoveredLectureIds.add(t.lectureId);
     }
     newHist.push({
-      id: createHistId(),
+      id: allocateUniqueHistoryId(createHistId, usedIds, fallbackCounter),
       userId: prev.profile.userId,
       plannerId: expectedPlannerId,
       taskId: t.id,

@@ -16,6 +16,7 @@ import {
   loadCloudWorkspaceCore,
   MAX_LOCAL_TASK_HISTORY,
   removeTaskIdsFromDailyPlan,
+  sanitizeId,
   SUBCOLLECTIONS,
   syncWorkspaceToCloudCore,
   type SubcollectionName,
@@ -4575,3 +4576,248 @@ test('0.2B.6: add/update/delete task, backlog recovery, and schedule apply recon
   assert.equal(genEmpty.lectures.find((l) => l.id === ctx.lecP1Id)?.status, 'skipped');
   assert.equal(genEmpty.taskHistory.length, histCountBefore);
 });
+
+// ============================================================================
+// Task 0.2B.6-FIX1: History ID Uniqueness & Firestore-Safe Allocation
+// ============================================================================
+
+const FIRESTORE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function assertValidFirestoreHistoryId(id: string): void {
+  assert.ok(FIRESTORE_ID_PATTERN.test(id), `Expected valid Firestore ID, got ${JSON.stringify(id)} (len=${id.length})`);
+  assert.equal(sanitizeId(id), id, `Expected idempotent sanitizeId for ${JSON.stringify(id)}`);
+}
+
+test('0.2B.6-FIX1: allocateUniqueHistoryId enforces Firestore validity, <=128 chars, and uniqueness after sanitization', () => {
+  // Raw entries in usedIds that sanitize to colliding keys
+  const used = new Set<string>(['dup_id', 'dup_id_1', 'a/b', 'x'.repeat(200)]);
+  const counter = { value: 0 };
+
+  // Existing ID collision + repeated output
+  const c1 = allocateUniqueHistoryId(() => 'dup_id', used, counter);
+  const c2 = allocateUniqueHistoryId(() => 'dup_id', used, counter);
+  assertValidFirestoreHistoryId(c1);
+  assertValidFirestoreHistoryId(c2);
+  assert.notEqual(c1, 'dup_id');
+  assert.notEqual(c1, 'dup_id_1');
+  assert.notEqual(c1, c2);
+
+  // Blank & whitespace output
+  const b1 = allocateUniqueHistoryId(() => '', used, counter);
+  const b2 = allocateUniqueHistoryId(() => '   \t  ', used, counter);
+  assert.equal(b1, 'hist');
+  assertValidFirestoreHistoryId(b1);
+  assertValidFirestoreHistoryId(b2);
+  assert.notEqual(b1, b2);
+
+  // Invalid characters + two distinct raw IDs that sanitize to the same value ('a/b' already in usedIds)
+  const s1 = allocateUniqueHistoryId(() => 'a/b', used, counter);
+  const s2 = allocateUniqueHistoryId(() => 'a_b', used, counter);
+  const s3 = allocateUniqueHistoryId(() => 'a:b', used, counter);
+  const s4 = allocateUniqueHistoryId(() => '///', used, counter);
+  for (const id of [s1, s2, s3, s4]) {
+    assertValidFirestoreHistoryId(id);
+  }
+  const sanSanity = [s1, s2, s3, s4].map((id) => sanitizeId(id));
+  assert.equal(new Set(sanSanity).size, 4);
+  assert.ok(!sanSanity.includes('a_b'), 'Must not collide with sanitized pre-existing raw ID a/b -> a_b');
+
+  // 200-char oversized output colliding with existing 200-char raw ID (same 128-char prefix)
+  const o1 = allocateUniqueHistoryId(() => 'x'.repeat(200), used, counter);
+  const o2 = allocateUniqueHistoryId(() => 'x'.repeat(128), used, counter);
+  assertValidFirestoreHistoryId(o1);
+  assertValidFirestoreHistoryId(o2);
+  assert.equal(o1.length, 128);
+  assert.equal(o2.length, 128);
+  assert.notEqual(o1, o2);
+  assert.notEqual(o1, 'x'.repeat(128));
+
+  // Suffix collision when base_N already exists
+  const sufUsed = new Set<string>(['foo', 'foo_1', 'foo_2']);
+  const sufCounter = { value: 0 };
+  const sufRes = allocateUniqueHistoryId(() => 'foo', sufUsed, sufCounter);
+  assert.equal(sufRes, 'foo_3');
+  assertValidFirestoreHistoryId(sufRes);
+
+  // All returned IDs across the first batch remain unique after sanitizeId
+  const allAllocated = [c1, c2, b1, b2, s1, s2, s3, s4, o1, o2];
+  assert.equal(new Set(allAllocated.map((id) => sanitizeId(id))).size, allAllocated.length);
+});
+
+test('0.2B.6-FIX1: addTaskToWorkspace prevents collisions, blank IDs, oversized IDs, and invalid chars', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const baseHist: TaskHistoryEntry[] = [
+    {
+      id: 'dup_id',
+      userId: 'u_c03',
+      plannerId: ctx.p1Id,
+      taskId: ctx.taskP1Id,
+      taskTitle: 'Existing',
+      action: 'created',
+      toStatus: 'pending',
+      timestamp: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'a/b',
+      userId: 'u_c03',
+      plannerId: ctx.p1Id,
+      taskId: ctx.taskP1Id,
+      taskTitle: 'Existing raw',
+      action: 'created',
+      toStatus: 'pending',
+      timestamp: '2026-12-01T00:00:01.000Z',
+    },
+  ];
+  let ws: StudyWorkspaceState = { ...ctx.ws, taskHistory: baseHist };
+  const inputs = [
+    { id: 'nt_1', histId: 'dup_id' },
+    { id: 'nt_2', histId: '' },
+    { id: 'nt_3', histId: '   ' },
+    { id: 'nt_4', histId: 'z'.repeat(200) },
+    { id: 'nt_5', histId: 'a_b' },
+    { id: 'nt_6', histId: 'bad/id?with spaces!' },
+  ];
+
+  for (const item of inputs) {
+    const res = addTaskToWorkspace(
+      ws,
+      {
+        plannerId: ctx.p1Id,
+        subjectId: ctx.subP1Id,
+        chapterId: ctx.chP1Id,
+        lectureId: ctx.lecP1Id,
+        title: `Task ${item.id}`,
+        taskType: 'lecture',
+        date: '2026-12-12',
+        originalDate: '2026-12-12',
+        estimatedMinutes: 30,
+        actualMinutes: 0,
+        status: 'pending',
+        priority: 'medium',
+        sequence: 1,
+      },
+      { id: item.id, histId: item.histId, now: '2026-12-20' }
+    );
+    assert.equal(res.ok, true);
+    const createdHist = res.nextState.taskHistory[0];
+    assertValidFirestoreHistoryId(createdHist.id);
+    assert.equal(createdHist.action, 'created');
+    ws = res.nextState;
+  }
+
+  const sanitizedAll = ws.taskHistory.map((h) => sanitizeId(h.id));
+  assert.equal(new Set(sanitizedAll).size, ws.taskHistory.length);
+  assert.ok(ws.taskHistory.length <= MAX_LOCAL_TASK_HISTORY);
+});
+
+test('0.2B.6-FIX1: applyBacklogRecoveryToWorkspace allocates unique sanitized IDs across batch, preserves cap and ordering', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const tasks = [
+    makeLinkedTask('u_c03', 'r1', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'pending', { date: '2026-12-01' }),
+    makeLinkedTask('u_c03', 'r2', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'pending', { date: '2026-12-02' }),
+    makeLinkedTask('u_c03', 'r3', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'pending', { date: '2026-12-03' }),
+    makeLinkedTask('u_c03', 'r4', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'pending', { date: '2026-12-04' }),
+    makeLinkedTask('u_c03', 'r5', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'pending', { date: '2026-12-05' }),
+    makeLinkedTask('u_c03', 'r6', ctx.p1Id, ctx.subP1Id, ctx.chP1Id, ctx.lecP1Id, 'pending', { date: '2026-12-06' }),
+  ];
+  const makePreview = (ids: string[]) => ({
+    plannerId: ctx.p1Id,
+    preview: {
+      mode: 'balanced' as const,
+      totalBacklogMinutes: ids.length * 30,
+      recoveredTasks: ids.map((taskId, i) => ({
+        taskId,
+        title: `Task ${taskId}`,
+        fromDate: `2026-12-0${i + 1}`,
+        toDate: `2026-12-${15 + i}`,
+        estimatedMinutes: 30,
+      })),
+      unfitTasks: [],
+      dailyAdditions: {},
+    },
+  });
+
+  // 1. Existing collision + repeated generator output + blank + oversized + intra-batch sanitization collision
+  const existingHist: TaskHistoryEntry[] = [
+    {
+      id: 'dup_id',
+      userId: 'u_c03',
+      plannerId: ctx.p1Id,
+      taskId: 'old_t',
+      taskTitle: 'Old',
+      action: 'created',
+      toStatus: 'pending',
+      timestamp: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'a:b',
+      userId: 'u_c03',
+      plannerId: ctx.p1Id,
+      taskId: 'old_t2',
+      taskTitle: 'Old raw',
+      action: 'created',
+      toStatus: 'pending',
+      timestamp: '2026-12-01T00:00:01.000Z',
+    },
+  ];
+  const ws: StudyWorkspaceState = { ...ctx.ws, tasks, taskHistory: existingHist };
+  const rawOutputs = ['dup_id', 'dup_id', '   ', 'y'.repeat(200), 'a/b', 'a_b'];
+  let idx = 0;
+  const recovered = applyBacklogRecoveryToWorkspace(
+    ws,
+    makePreview(['r1', 'r2', 'r3', 'r4', 'r5', 'r6']),
+    ctx.p1Id,
+    '2026-12-20',
+    () => rawOutputs[idx++] ?? 'fallback',
+    '2026-12-20T09:00:00.000Z'
+  );
+  assert.equal(recovered.taskHistory.length, 8);
+  const newEntries = recovered.taskHistory.slice(0, 6);
+  assert.deepEqual(
+    newEntries.map((h) => h.taskId),
+    ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']
+  );
+  for (const h of newEntries) {
+    assertValidFirestoreHistoryId(h.id);
+    assert.ok((h.reason ?? '').length <= 300);
+  }
+  assert.equal(
+    new Set(recovered.taskHistory.map((h) => sanitizeId(h.id))).size,
+    recovered.taskHistory.length
+  );
+
+  // 2. Cap at MAX_LOCAL_TASK_HISTORY (200) and newest-first ordering with repeated IDs
+  const fullHist: TaskHistoryEntry[] = Array.from({ length: MAX_LOCAL_TASK_HISTORY }, (_, i) => ({
+    id: `old_${i}`,
+    userId: 'u_c03',
+    plannerId: ctx.p1Id,
+    taskId: 'old',
+    taskTitle: 'Old',
+    action: 'started',
+    toStatus: 'in_progress',
+    timestamp: '2026-12-01T00:00:00.000Z',
+  }));
+  const capped = applyBacklogRecoveryToWorkspace(
+    { ...ws, taskHistory: fullHist },
+    makePreview(['r1', 'r2', 'r3']),
+    ctx.p1Id,
+    '2026-12-21',
+    () => 'repeat_cap_id',
+    '2026-12-21T09:00:00.000Z'
+  );
+  assert.equal(capped.taskHistory.length, MAX_LOCAL_TASK_HISTORY);
+  assert.deepEqual(
+    capped.taskHistory.slice(0, 3).map((h) => h.taskId),
+    ['r1', 'r2', 'r3']
+  );
+  assert.equal(capped.taskHistory[3].id, 'old_0');
+  assert.equal(capped.taskHistory[capped.taskHistory.length - 1].id, `old_${MAX_LOCAL_TASK_HISTORY - 4}`);
+  for (const h of capped.taskHistory.slice(0, 3)) {
+    assertValidFirestoreHistoryId(h.id);
+  }
+  assert.equal(
+    new Set(capped.taskHistory.map((h) => sanitizeId(h.id))).size,
+    capped.taskHistory.length
+  );
+});
+
