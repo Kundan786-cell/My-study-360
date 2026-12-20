@@ -1625,6 +1625,51 @@ export function applyDeleteChapterToWorkspace(
   };
 }
 
+export function applyDeleteExamProfileToWorkspace(
+  prev: StudyWorkspaceState,
+  examId: string,
+  now: string
+): StudyWorkspaceState {
+  if (!prev.examProfiles.some((e) => e.id === examId)) {
+    return prev;
+  }
+
+  const nextExamProfiles = prev.examProfiles.filter((e) => e.id !== examId);
+
+  let subjectsChanged = false;
+  const nextSubjects = prev.subjects.map((s) => {
+    if (!s.examProfileIds.includes(examId)) {
+      return s;
+    }
+    subjectsChanged = true;
+    return {
+      ...s,
+      examProfileIds: s.examProfileIds.filter((id) => id !== examId),
+      updatedAt: now,
+    };
+  });
+
+  let testsChanged = false;
+  const nextTests = prev.tests.map((test) => {
+    if (test.examProfileId !== examId) {
+      return test;
+    }
+    testsChanged = true;
+    return {
+      ...test,
+      examProfileId: undefined,
+      updatedAt: now,
+    };
+  });
+
+  return {
+    ...prev,
+    examProfiles: nextExamProfiles,
+    subjects: subjectsChanged ? nextSubjects : prev.subjects,
+    tests: testsChanged ? nextTests : prev.tests,
+  };
+}
+
 export interface OwnedScheduleDraft {
   plannerId: string;
   output: SchedulerOutput;

@@ -69,6 +69,7 @@ import {
   addTestRecordToWorkspace,
   applyBacklogRecoveryToWorkspace,
   applyDeleteChapterToWorkspace,
+  applyDeleteExamProfileToWorkspace,
   applyDeleteLectureToWorkspace,
   applyDeleteSubjectToWorkspace,
   applyDeleteTaskToWorkspace,
@@ -956,15 +957,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteExamProfile = useCallback((examId: string) => {
     const now = getTodayLocalStr();
-    controller.update((prev) => ({
-      ...prev,
-      examProfiles: prev.examProfiles.filter((e) => e.id !== examId),
-      subjects: prev.subjects.map((s) =>
-        s.examProfileIds.includes(examId)
-          ? { ...s, examProfileIds: s.examProfileIds.filter((id) => id !== examId), updatedAt: now }
-          : s
-      ),
-    }));
+    controller.update((prev) => applyDeleteExamProfileToWorkspace(prev, examId, now));
   }, [controller]);
 
   const addSubject = useCallback(

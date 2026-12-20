@@ -8,7 +8,7 @@ import {
   type PracticeRecordMutationResult,
 } from '../engine/numericValidation';
 import { generateStudyPlan } from '../engine/scheduler';
-import type { Chapter, DailyPlan, Lecture, LectureStatus, PracticeRecord, RevisionRecord, StudyTask, StudyWorkspaceState, TaskHistoryEntry, TaskStatus, TestRecord } from '../types/study';
+import type { Chapter, DailyPlan, ExamProfile, Lecture, LectureStatus, PracticeRecord, RevisionRecord, StudyTask, StudyWorkspaceState, Subject, TaskHistoryEntry, TaskStatus, TestRecord } from '../types/study';
 import {
   addTaskIdsToDailyPlan,
   DailyPlanRemovedLimitError,
@@ -35,6 +35,7 @@ import {
   allocateUniqueHistoryId,
   applyBacklogRecoveryToWorkspace,
   applyDeleteChapterToWorkspace,
+  applyDeleteExamProfileToWorkspace,
   applyDeleteLectureToWorkspace,
   applyDeleteSubjectToWorkspace,
   applyDeleteTaskToWorkspace,
@@ -5884,4 +5885,294 @@ test('0.2B.7B (D-02B): cascades target-planner records, cleans cross-planner pre
   assert.strictEqual(after.taskHistory, state.taskHistory);
   assert.equal(JSON.stringify(state), snapshot);
 });
+
+// ============================================================================
+// Task 0.2B.7C Regression Tests (D-03: ExamProfile Deletion Integrity)
+// ============================================================================
+
+test('0.2B.7C (D-03): applyDeleteExamProfileToWorkspace returns exact prev reference when examId is missing and preserves array refs when no records link to profile', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const snapshotMissing = JSON.stringify(ctx.ws);
+
+  const missingAfter = applyDeleteExamProfileToWorkspace(ctx.ws, 'exam_does_not_exist', '2026-12-30');
+  assert.strictEqual(missingAfter, ctx.ws);
+  assert.equal(JSON.stringify(ctx.ws), snapshotMissing);
+
+  const orphanExam: ExamProfile = {
+    ...ctx.ws.examProfiles[0],
+    id: 'exam_unlinked',
+    plannerId: ctx.p1Id,
+    name: 'Unlinked Exam',
+    updatedAt: '2026-12-01',
+  };
+  const wsUnlinked: StudyWorkspaceState = {
+    ...ctx.ws,
+    examProfiles: [...ctx.ws.examProfiles, orphanExam],
+  };
+  const snapshotUnlinked = JSON.stringify(wsUnlinked);
+
+  const afterUnlinked = applyDeleteExamProfileToWorkspace(wsUnlinked, 'exam_unlinked', '2026-12-30');
+  assert.equal(afterUnlinked.examProfiles.some((e) => e.id === 'exam_unlinked'), false);
+  assert.equal(afterUnlinked.examProfiles.length, ctx.ws.examProfiles.length);
+  assert.strictEqual(afterUnlinked.subjects, wsUnlinked.subjects);
+  assert.strictEqual(afterUnlinked.tests, wsUnlinked.tests);
+  assert.strictEqual(afterUnlinked.planners, wsUnlinked.planners);
+  assert.strictEqual(afterUnlinked.chapters, wsUnlinked.chapters);
+  assert.strictEqual(afterUnlinked.lectures, wsUnlinked.lectures);
+  assert.strictEqual(afterUnlinked.tasks, wsUnlinked.tasks);
+  assert.strictEqual(afterUnlinked.dailyPlans, wsUnlinked.dailyPlans);
+  assert.strictEqual(afterUnlinked.practiceRecords, wsUnlinked.practiceRecords);
+  assert.strictEqual(afterUnlinked.revisionRecords, wsUnlinked.revisionRecords);
+  assert.strictEqual(afterUnlinked.taskHistory, wsUnlinked.taskHistory);
+  assert.equal(JSON.stringify(wsUnlinked), snapshotUnlinked);
+});
+
+test('0.2B.7C (D-03): clears examProfileId on one linked TestRecord and enables subsequent updateTestRecordInWorkspace edit', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const snapshot = JSON.stringify(ctx.ws);
+
+  const after = applyDeleteExamProfileToWorkspace(ctx.ws, ctx.examP1Id, '2026-12-30');
+  assert.equal(after.examProfiles.some((e) => e.id === ctx.examP1Id), false);
+
+  const nextTest = after.tests.find((t) => t.id === ctx.testP1Id)!;
+  assert.equal(nextTest.examProfileId, undefined);
+  assert.equal(nextTest.updatedAt, '2026-12-30');
+  assert.deepEqual(nextTest.subjectIds, [ctx.subP1Id]);
+  assert.deepEqual(nextTest.chapterIds, [ctx.chP1Id]);
+  assert.deepEqual(nextTest.auditHistory, ctx.ws.tests[0].auditHistory);
+
+  // Subsequent edit touching subjectIds / chapterIds / examProfileId succeeds now that dangling examProfileId is cleared
+  const edited = updateTestRecordInWorkspace(
+    after,
+    ctx.testP1Id,
+    { subjectIds: [ctx.subP1bId], chapterIds: [ctx.chP1bId], examProfileId: undefined },
+    { auditId: 'aud_after_exam_del', now: '2026-12-31' }
+  );
+  assert.notStrictEqual(edited, after);
+  const editedTest = edited.tests.find((t) => t.id === ctx.testP1Id)!;
+  assert.deepEqual(editedTest.subjectIds, [ctx.subP1bId]);
+  assert.deepEqual(editedTest.chapterIds, [ctx.chP1bId]);
+  assert.equal(editedTest.examProfileId, undefined);
+  assert.equal(editedTest.updatedAt, '2026-12-31');
+  assert.equal(JSON.stringify(ctx.ws), snapshot);
+});
+
+test('0.2B.7C (D-03): handles multiple mixed-status and cross-planner TestRecords, duplicate ExamProfile and Subject.examProfileIds entries, malformed/empty examProfileId, and preserves unrelated refs and input immutability', () => {
+  const ctx = buildTwoPlannerWorkspace();
+  const { ws, p1Id, p2Id, examP1Id, examP2Id, subP1Id, subP1bId, subP2Id, chP1Id, chP2Id } = ctx;
+
+  // Duplicate ExamProfile entry with same ID
+  const dupExamP1: ExamProfile = {
+    ...ws.examProfiles.find((e) => e.id === examP1Id)!,
+    name: 'JEE P1 Duplicate',
+  };
+  const keepExamP2 = ws.examProfiles.find((e) => e.id === examP2Id)!;
+
+  // Subjects: duplicate examProfileIds in target planner, foreign-planner corrupted ref, unrelated subject
+  const subP1Dup: Subject = {
+    ...ws.subjects.find((s) => s.id === subP1Id)!,
+    examProfileIds: [examP1Id, examP2Id, examP1Id],
+    updatedAt: '2026-12-01',
+  };
+  const subP1Unaffected: Subject = {
+    ...ws.subjects.find((s) => s.id === subP1bId)!,
+    examProfileIds: [examP2Id],
+    updatedAt: '2026-12-02',
+  };
+  const subP2Corrupt: Subject = {
+    ...ws.subjects.find((s) => s.id === subP2Id)!,
+    examProfileIds: [examP1Id, examP1Id, examP2Id],
+    updatedAt: '2026-12-03',
+  };
+
+  const tScheduledP1: TestRecord = {
+    ...ws.tests[0],
+    id: 'test_sched_p1',
+    plannerId: p1Id,
+    examProfileId: examP1Id,
+    title: 'Scheduled Mock',
+    subjectIds: [subP1Id],
+    chapterIds: [chP1Id],
+    testDate: '2026-12-20',
+    durationMinutes: 180,
+    maxMarks: 300,
+    obtainedMarks: undefined,
+    correctCount: 0,
+    incorrectCount: 0,
+    unattemptedCount: 75,
+    analysisNotes: 'Planned mock',
+    retestDate: '2026-12-28',
+    status: 'scheduled',
+    auditHistory: [{ id: 'aud_s1', editedAt: '2026-12-01T00:00:00.000Z', summary: 'Scheduled' }],
+    createdAt: '2026-12-01',
+    updatedAt: '2026-12-01',
+  };
+  const tCompletedP1: TestRecord = {
+    ...tScheduledP1,
+    id: 'test_done_p1',
+    title: 'Completed Mock',
+    obtainedMarks: 245,
+    correctCount: 63,
+    incorrectCount: 7,
+    unattemptedCount: 5,
+    analysisNotes: 'Strong accuracy',
+    status: 'completed',
+    auditHistory: [
+      { id: 'aud_c1', editedAt: '2026-12-02T00:00:00.000Z', summary: 'Initial 240', newMarks: 240 },
+      { id: 'aud_c2', editedAt: '2026-12-03T00:00:00.000Z', summary: 'Recheck 245', previousMarks: 240, newMarks: 245 },
+    ],
+    createdAt: '2026-12-02',
+    updatedAt: '2026-12-03',
+  };
+  const tCrossPlannerP2: TestRecord = {
+    ...tCompletedP1,
+    id: 'test_cross_p2',
+    plannerId: p2Id,
+    examProfileId: examP1Id,
+    subjectIds: [subP2Id],
+    chapterIds: [chP2Id],
+    obtainedMarks: 192,
+    auditHistory: [{ id: 'aud_p2', editedAt: '2026-12-04T00:00:00.000Z', summary: 'P2 score 192', newMarks: 192 }],
+    createdAt: '2026-12-04',
+    updatedAt: '2026-12-04',
+  };
+  const tUnrelatedP2: TestRecord = {
+    ...tCompletedP1,
+    id: 'test_keep_p2',
+    plannerId: p2Id,
+    examProfileId: examP2Id,
+    updatedAt: '2026-12-05',
+  };
+  const tUndefinedExam: TestRecord = {
+    ...tScheduledP1,
+    id: 'test_undef_exam',
+    examProfileId: undefined,
+    updatedAt: '2026-12-06',
+  };
+  const tEmptyExam: TestRecord = {
+    ...tScheduledP1,
+    id: 'test_empty_exam',
+    examProfileId: '',
+    updatedAt: '2026-12-06',
+  };
+
+  const state: StudyWorkspaceState = {
+    ...ws,
+    examProfiles: [ws.examProfiles.find((e) => e.id === examP1Id)!, keepExamP2, dupExamP1],
+    subjects: [subP1Dup, subP1Unaffected, subP2Corrupt],
+    tests: [tScheduledP1, tCompletedP1, tCrossPlannerP2, tUnrelatedP2, tUndefinedExam, tEmptyExam],
+  };
+  const snapshot = JSON.stringify(state);
+
+  const after = applyDeleteExamProfileToWorkspace(state, examP1Id, '2026-12-30');
+
+  // All duplicate entries matching examP1Id removed; keepExamP2 preserved by exact ref
+  assert.deepEqual(after.examProfiles.map((e) => e.id), [examP2Id]);
+  assert.strictEqual(after.examProfiles[0], keepExamP2);
+
+  // Subject examProfileIds cleaned across planners including duplicates; unaffected subject keeps exact ref
+  const nextSubP1 = after.subjects.find((s) => s.id === subP1Id)!;
+  assert.deepEqual(nextSubP1.examProfileIds, [examP2Id]);
+  assert.equal(nextSubP1.updatedAt, '2026-12-30');
+  assert.strictEqual(after.subjects.find((s) => s.id === subP1bId), subP1Unaffected);
+  const nextSubP2 = after.subjects.find((s) => s.id === subP2Id)!;
+  assert.deepEqual(nextSubP2.examProfileIds, [examP2Id]);
+  assert.equal(nextSubP2.updatedAt, '2026-12-30');
+
+  // All linked TestRecords preserved verbatim except examProfileId: undefined & updatedAt
+  for (const orig of [tScheduledP1, tCompletedP1, tCrossPlannerP2]) {
+    const next = after.tests.find((t) => t.id === orig.id)!;
+    assert.ok(next);
+    assert.equal(next.examProfileId, undefined);
+    assert.equal(next.updatedAt, '2026-12-30');
+    assert.equal(next.plannerId, orig.plannerId);
+    assert.equal(next.title, orig.title);
+    assert.deepEqual(next.subjectIds, orig.subjectIds);
+    assert.deepEqual(next.chapterIds, orig.chapterIds);
+    assert.equal(next.testDate, orig.testDate);
+    assert.equal(next.durationMinutes, orig.durationMinutes);
+    assert.equal(next.maxMarks, orig.maxMarks);
+    assert.equal(next.obtainedMarks, orig.obtainedMarks);
+    assert.equal(next.correctCount, orig.correctCount);
+    assert.equal(next.incorrectCount, orig.incorrectCount);
+    assert.equal(next.unattemptedCount, orig.unattemptedCount);
+    assert.equal(next.analysisNotes, orig.analysisNotes);
+    assert.equal(next.retestDate, orig.retestDate);
+    assert.equal(next.status, orig.status);
+    assert.deepEqual(next.auditHistory, orig.auditHistory);
+    assert.equal(next.createdAt, orig.createdAt);
+  }
+
+  // Unrelated, undefined, and empty examProfileId TestRecords retain exact refs
+  assert.strictEqual(after.tests.find((t) => t.id === 'test_keep_p2'), tUnrelatedP2);
+  assert.strictEqual(after.tests.find((t) => t.id === 'test_undef_exam'), tUndefinedExam);
+  assert.strictEqual(after.tests.find((t) => t.id === 'test_empty_exam'), tEmptyExam);
+
+  // All unrelated workspace collections retain exact refs
+  assert.strictEqual(after.planners, state.planners);
+  assert.strictEqual(after.chapters, state.chapters);
+  assert.strictEqual(after.lectures, state.lectures);
+  assert.strictEqual(after.tasks, state.tasks);
+  assert.strictEqual(after.dailyPlans, state.dailyPlans);
+  assert.strictEqual(after.practiceRecords, state.practiceRecords);
+  assert.strictEqual(after.revisionRecords, state.revisionRecords);
+  assert.strictEqual(after.taskHistory, state.taskHistory);
+
+  // Input workspace untouched
+  assert.equal(JSON.stringify(state), snapshot);
+});
+
+test('0.2B.7C (D-03): cleared TestRecord.examProfileId syncs to RulesEnforcingSim as empty string and hydrates back as undefined with scores and auditHistory preserved', async () => {
+  const sim = new RulesEnforcingSim();
+  const transport = sim.createTransport();
+  const runtime = createWorkspaceSyncRuntime();
+  const storage = new InMemoryStorage();
+  const uid = 'u_c03';
+  sim.currentAuth = { uid, emailVerified: true };
+
+  const ctx = buildTwoPlannerWorkspace();
+  const linkedTest: TestRecord = {
+    ...ctx.ws.tests[0],
+    id: 'test_sync_exam_del',
+    plannerId: ctx.p1Id,
+    examProfileId: ctx.examP1Id,
+    subjectIds: [ctx.subP1Id],
+    chapterIds: [ctx.chP1Id],
+    obtainedMarks: 84,
+    maxMarks: 100,
+    status: 'completed',
+    auditHistory: [{ id: 'aud_sync_1', editedAt: '2026-12-02T00:00:00.000Z', summary: 'Scored 84', newMarks: 84 }],
+    updatedAt: '2026-12-02',
+  };
+  const initial: StudyWorkspaceState = {
+    ...ctx.ws,
+    tests: [linkedTest],
+  };
+
+  await syncWorkspaceWithRuntime(uid, initial, transport, runtime, SIM_SENTINELS, storage);
+
+  const deleted = applyDeleteExamProfileToWorkspace(initial, ctx.examP1Id, '2026-12-30');
+  assert.equal(deleted.examProfiles.some((e) => e.id === ctx.examP1Id), false);
+  assert.equal(deleted.tests[0].examProfileId, undefined);
+
+  reconcilePendingDeletionsFromState(uid, initial, deleted, runtime.tracker, storage);
+  await syncWorkspaceWithRuntime(uid, deleted, transport, runtime, SIM_SENTINELS, storage);
+
+  const rawStoredTest = sim.docs.get(`users/${uid}/tests/test_sync_exam_del`);
+  assert.ok(rawStoredTest);
+  assert.equal(rawStoredTest.examProfileId, '');
+
+  const freshRuntime = createWorkspaceSyncRuntime();
+  const loaded = await loadCloudWorkspaceCore(uid, transport, freshRuntime.tracker);
+  assert.ok(loaded && loaded.tests && loaded.examProfiles);
+  assert.equal(loaded.examProfiles.some((e) => e.id === ctx.examP1Id), false);
+  const hydratedTest = loaded.tests.find((t) => t.id === 'test_sync_exam_del')!;
+  assert.equal(hydratedTest.examProfileId, undefined);
+  assert.equal(hydratedTest.obtainedMarks, 84);
+  assert.equal(hydratedTest.status, 'completed');
+  assert.equal(hydratedTest.auditHistory.length, 1);
+  assert.equal(hydratedTest.auditHistory[0].id, 'aud_sync_1');
+  assert.equal(hydratedTest.auditHistory[0].newMarks, 84);
+});
+
 
