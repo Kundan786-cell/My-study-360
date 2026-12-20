@@ -51,21 +51,25 @@ export const PracticeView: React.FC = () => {
   const [completeIncorrectInput, setCompleteIncorrectInput] = useState('0');
   const [completeErr, setCompleteErr] = useState('');
 
-  // Analytics summary
-  const totalAttempted = records.reduce(
+  // Analytics summary (completed records only, aligned with computeDashboardMetrics)
+  const completedRecords = records.filter((r) => r.status === 'completed');
+  const totalAttempted = completedRecords.reduce(
     (s, r) => s + sanitizeFiniteNonNegative(r.attemptedQuestions, 0),
     0
   );
-  const totalCorrect = records.reduce(
+  const totalCorrect = completedRecords.reduce(
     (s, r) => s + sanitizeFiniteNonNegative(r.correctAnswers, 0),
     0
   );
-  const totalIncorrect = records.reduce(
+  const totalIncorrect = completedRecords.reduce(
     (s, r) => s + sanitizeFiniteNonNegative(r.incorrectAnswers, 0),
     0
   );
   const totalValid = totalCorrect + totalIncorrect;
-  const overallAccuracy = totalValid > 0 ? Math.round((totalCorrect / totalValid) * 1000) / 10 : 0;
+  const overallAccuracy =
+    totalValid > 0
+      ? Math.min(100, Math.max(0, Math.round((totalCorrect / totalValid) * 1000) / 10))
+      : null;
   const pendingCount = records.filter((r) => r.status === 'pending').length;
 
   const handleAdd = (e: React.FormEvent) => {
@@ -177,7 +181,7 @@ export const PracticeView: React.FC = () => {
         <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">
           <p className="text-xs text-slate-500 dark:text-slate-400">Valid Attempt Accuracy</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
-            {overallAccuracy}%
+            {overallAccuracy !== null ? `${overallAccuracy}%` : '—'}
           </p>
         </div>
         <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4">

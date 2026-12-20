@@ -15,6 +15,7 @@ import type {
   TestRecord,
   UserProfile,
 } from '../types/study';
+import { sanitizePracticeRecordCounts } from '../engine/numericValidation';
 
 export const SUBCOLLECTIONS = [
   'planners',
@@ -443,6 +444,42 @@ export function normalizeLoadedProfile(
   };
 }
 
+function normalizePracticeStatusAndCounts(input: {
+  status: unknown;
+  totalQuestions: unknown;
+  attemptedQuestions: unknown;
+  correctAnswers: unknown;
+  incorrectAnswers: unknown;
+  skippedQuestions?: unknown;
+}): {
+  status: PracticeRecord['status'];
+  totalQuestions: number;
+  attemptedQuestions: number;
+  correctAnswers: number;
+  incorrectAnswers: number;
+  skippedQuestions: number;
+} {
+  const status: PracticeRecord['status'] = input.status === 'completed' ? 'completed' : 'pending';
+  const counts = sanitizePracticeRecordCounts(
+    status === 'pending'
+      ? {
+          totalQuestions: input.totalQuestions,
+          attemptedQuestions: 0,
+          correctAnswers: 0,
+          incorrectAnswers: 0,
+          skippedQuestions: undefined,
+        }
+      : {
+          totalQuestions: input.totalQuestions,
+          attemptedQuestions: input.attemptedQuestions,
+          correctAnswers: input.correctAnswers,
+          incorrectAnswers: input.incorrectAnswers,
+          skippedQuestions: input.skippedQuestions,
+        }
+  );
+  return { status, ...counts };
+}
+
 export function normalizeLoadedDoc(
   col: SubcollectionName,
   docId: string,
@@ -630,7 +667,15 @@ export function normalizeLoadedDoc(
       return plan;
     }
 
-    case 'practiceRecords':
+    case 'practiceRecords': {
+      const normalizedCounts = normalizePracticeStatusAndCounts({
+        status: raw.status,
+        totalQuestions: raw.totalQuestions,
+        attemptedQuestions: raw.attemptedQuestions,
+        correctAnswers: raw.correctAnswers,
+        incorrectAnswers: raw.incorrectAnswers,
+        skippedQuestions: raw.skippedQuestions,
+      });
       return {
         ...raw,
         id,
@@ -640,18 +685,22 @@ export function normalizeLoadedDoc(
         chapterId: typeof raw.chapterId === 'string' ? raw.chapterId : '',
         title: typeof raw.title === 'string' ? raw.title : 'Practice Set',
         practiceType: raw.practiceType ?? 'dpp',
-        totalQuestions: clamp(raw.totalQuestions, 1, 1000, 10),
-        attemptedQuestions: clamp(raw.attemptedQuestions, 0, 1000, 0),
-        correctAnswers: clamp(raw.correctAnswers, 0, 1000, 0),
-        incorrectAnswers: clamp(raw.incorrectAnswers, 0, 1000, 0),
-        skippedQuestions: clamp(raw.skippedQuestions, 0, 1000, 0),
+        totalQuestions: normalizedCounts.totalQuestions,
+        attemptedQuestions: normalizedCounts.attemptedQuestions,
+        correctAnswers: normalizedCounts.correctAnswers,
+        incorrectAnswers: normalizedCounts.incorrectAnswers,
+        skippedQuestions: normalizedCounts.skippedQuestions,
         difficulty: raw.difficulty ?? 'medium',
         resourceLink: typeof raw.resourceLink === 'string' && raw.resourceLink ? raw.resourceLink : undefined,
-        completionDate: normalizeTimestampValue(raw.completionDate, '') || undefined,
-        status: raw.status ?? 'pending',
+        completionDate:
+          normalizedCounts.status === 'pending'
+            ? undefined
+            : normalizeTimestampValue(raw.completionDate, '') || undefined,
+        status: normalizedCounts.status,
         createdAt,
         updatedAt,
       } as PracticeRecord;
+    }
 
     case 'tests':
       return {
@@ -975,21 +1024,30 @@ function buildDailyPlanPayloads(uid: string, dp: DailyPlan, sentinels: SyncSenti
 
 function buildPracticePayloads(uid: string, p: PracticeRecord, sentinels: SyncSentinels) {
   const id = sanitizeId(p.id);
+  const normalizedCounts = normalizePracticeStatusAndCounts({
+    status: p.status,
+    totalQuestions: p.totalQuestions,
+    attemptedQuestions: p.attemptedQuestions,
+    correctAnswers: p.correctAnswers,
+    incorrectAnswers: p.incorrectAnswers,
+    skippedQuestions: p.skippedQuestions,
+  });
   const mutable = stripUndefinedDeep({
     plannerId: sanitizeId(p.plannerId),
     subjectId: sanitizeId(p.subjectId),
     chapterId: sanitizeId(p.chapterId),
     title: (p.title || '').trim().slice(0, 180) || 'Practice Set',
     practiceType: p.practiceType,
-    totalQuestions: clamp(p.totalQuestions, 1, 1000, 1),
-    attemptedQuestions: clamp(p.attemptedQuestions, 0, 1000, 0),
-    correctAnswers: clamp(p.correctAnswers, 0, 1000, 0),
-    incorrectAnswers: clamp(p.incorrectAnswers, 0, 1000, 0),
-    skippedQuestions: clamp(p.skippedQuestions, 0, 1000, 0),
+    totalQuestions: normalizedCounts.totalQuestions,
+    attemptedQuestions: normalizedCounts.attemptedQuestions,
+    correctAnswers: normalizedCounts.correctAnswers,
+    incorrectAnswers: normalizedCounts.incorrectAnswers,
+    skippedQuestions: normalizedCounts.skippedQuestions,
     difficulty: p.difficulty,
     resourceLink: (p.resourceLink || '').slice(0, 500),
-    completionDate: (p.completionDate || '').slice(0, 32),
-    status: p.status,
+    completionDate:
+      normalizedCounts.status === 'pending' ? '' : (p.completionDate || '').slice(0, 32),
+    status: normalizedCounts.status,
     updatedAt: sentinels.serverTimestamp(),
   });
   return {
@@ -1172,51 +1230,1121 @@ export function normalizeWorkspaceOwnership(
   };
 }
 
+const DANGEROUS_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const YYYY_MM_DD_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))?$/;
+
+const ALLOWED_PREFERRED_LANGUAGES = new Set(['en', 'hi']);
+const ALLOWED_THEMES = new Set(['light', 'dark']);
+const ALLOWED_PLANNER_STATUSES = new Set(['active', 'paused', 'archived', 'completed']);
+const ALLOWED_SCHEDULING_MODES = new Set([
+  'balanced',
+  'deadline',
+  'backlog_recovery',
+  'revision',
+  'custom',
+]);
+const ALLOWED_EXAM_CATEGORIES = new Set(['Entrance', 'Board', 'Other']);
+const ALLOWED_EXAM_PRIORITIES = new Set(['primary', 'secondary']);
+const ALLOWED_EXAM_STATUSES = new Set(['active', 'paused', 'completed']);
+const ALLOWED_PRIORITIES = new Set(['high', 'medium', 'low']);
+const ALLOWED_TASK_PRIORITIES = new Set(['urgent', 'high', 'medium', 'low']);
+const ALLOWED_CHAPTER_STATUSES = new Set([
+  'not_started',
+  'in_progress',
+  'completed',
+  'needs_revision',
+  'on_hold',
+]);
+const ALLOWED_DIFFICULTIES = new Set(['easy', 'medium', 'hard']);
+const ALLOWED_LECTURE_STATUSES = new Set(['not_started', 'in_progress', 'completed', 'skipped']);
+const ALLOWED_TASK_TYPES = new Set([
+  'lecture',
+  'notes',
+  'practice',
+  'pyq',
+  'test',
+  'revision',
+  'review',
+  'custom',
+]);
+const ALLOWED_TASK_STATUSES = new Set([
+  'pending',
+  'in_progress',
+  'completed',
+  'skipped',
+  'deferred',
+]);
+const ALLOWED_PRACTICE_TYPES = new Set(['dpp', 'assignment', 'worksheet', 'pyq']);
+const ALLOWED_TEST_STATUSES = new Set(['scheduled', 'completed']);
+const ALLOWED_REVISION_STATUSES = new Set(['pending', 'completed', 'overdue']);
+const ALLOWED_TASK_HISTORY_ACTIONS = new Set([
+  'created',
+  'started',
+  'paused',
+  'completed',
+  'undone',
+  'skipped',
+  'rescheduled',
+  'deferred',
+  'recovered',
+]);
+const ALLOWED_EXAM_NOTICE_CATEGORIES = new Set([
+  'Application',
+  'Registration',
+  'Admit Card',
+  'Exam Date',
+  'Answer Key',
+  'Result',
+  'Syllabus',
+  'Official Notice',
+]);
+
+const MAX_CHAPTER_SUBTOPICS = 50;
+const MAX_TEST_AUDIT_HISTORY = 50;
+
+function isNonEmptyTrimmedString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isRealCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
+function isValidDateOnlyString(value: string): boolean {
+  const match = YYYY_MM_DD_RE.exec(value);
+  if (!match) return false;
+  return isRealCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]));
+}
+
+function isValidTimestampInput(
+  value: unknown,
+  options: { allowEmpty: boolean; allowNull: boolean }
+): boolean {
+  if (value === undefined) return true;
+  if (value === null) return options.allowNull;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return options.allowEmpty;
+    const ymd = YYYY_MM_DD_RE.exec(trimmed);
+    if (ymd) {
+      return isRealCalendarDate(Number(ymd[1]), Number(ymd[2]), Number(ymd[3]));
+    }
+    const iso = ISO_TIMESTAMP_RE.exec(trimmed);
+    if (!iso) {
+      return false;
+    }
+    const year = Number(iso[1]);
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    const hour = Number(iso[4]);
+    const minute = Number(iso[5]);
+    const second = iso[6] !== undefined ? Number(iso[6]) : 0;
+    if (!isRealCalendarDate(year, month, day)) {
+      return false;
+    }
+    if (hour > 23 || minute > 59 || second > 59) {
+      return false;
+    }
+    if (iso[9] !== undefined) {
+      const offsetHour = Number(iso[10]);
+      const offsetMinute = Number(iso[11]);
+      if (offsetHour > 23 || offsetMinute > 59) {
+        return false;
+      }
+    }
+    return !Number.isNaN(Date.parse(trimmed));
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && !Number.isNaN(new Date(value).getTime());
+  }
+  if (value instanceof Date) {
+    return !Number.isNaN(value.getTime());
+  }
+  if (typeof value === 'object') {
+    const obj = value as {
+      toDate?: unknown;
+      seconds?: unknown;
+      nanoseconds?: unknown;
+      _seconds?: unknown;
+      _nanoseconds?: unknown;
+    };
+    if (typeof obj.toDate === 'function') {
+      try {
+        const d = (obj.toDate as () => unknown)();
+        return d instanceof Date && !Number.isNaN(d.getTime());
+      } catch {
+        return false;
+      }
+    }
+    const sec = obj.seconds !== undefined ? obj.seconds : obj._seconds;
+    const ns = obj.nanoseconds !== undefined ? obj.nanoseconds : obj._nanoseconds;
+    if (typeof sec === 'number' && Number.isFinite(sec)) {
+      if (ns !== undefined && (typeof ns !== 'number' || !Number.isFinite(ns))) return false;
+      const ms = sec * 1000 + Math.floor(((ns as number | undefined) ?? 0) / 1e6);
+      return !Number.isNaN(new Date(ms).getTime());
+    }
+  }
+  return false;
+}
+
+function findDangerousKeyOrCycle(
+  value: unknown,
+  path: string,
+  activeAncestors: WeakSet<object>
+): string | null {
+  if (value === null || typeof value !== 'object') return null;
+  if (value instanceof Date) return null;
+  if (activeAncestors.has(value)) {
+    return `Invalid backup file structure: circular reference detected at "${path}".`;
+  }
+  activeAncestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const err = findDangerousKeyOrCycle(value[i], `${path}[${i}]`, activeAncestors);
+        if (err) return err;
+      }
+      return null;
+    }
+    for (const protoKey of DANGEROUS_PROTO_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(value, protoKey)) {
+        return `Invalid backup file structure: disallowed key "${protoKey}" at "${path}".`;
+      }
+    }
+    for (const key of Object.keys(value)) {
+      if (DANGEROUS_PROTO_KEYS.has(key)) {
+        return `Invalid backup file structure: disallowed key "${key}" at "${path}".`;
+      }
+      const err = findDangerousKeyOrCycle(
+        (value as Record<string, unknown>)[key],
+        `${path}.${key}`,
+        activeAncestors
+      );
+      if (err) return err;
+    }
+    return null;
+  } finally {
+    activeAncestors.delete(value);
+  }
+}
+
+function checkOptionalString(
+  obj: Record<string, unknown>,
+  field: string,
+  label: string
+): string | null {
+  const val = obj[field];
+  if (val !== undefined && typeof val !== 'string') {
+    return `Invalid backup file structure: ${label}.${field} must be a string.`;
+  }
+  return null;
+}
+
+function checkOptionalEnum(
+  obj: Record<string, unknown>,
+  field: string,
+  allowed: ReadonlySet<string>,
+  label: string
+): string | null {
+  const val = obj[field];
+  if (val === undefined) return null;
+  if (typeof val !== 'string' || !allowed.has(val)) {
+    return `Invalid backup file structure: ${label}.${field} has invalid value.`;
+  }
+  return null;
+}
+
+function checkOptionalTimestamp(
+  obj: Record<string, unknown>,
+  field: string,
+  label: string,
+  options: { allowEmpty: boolean; allowNull: boolean }
+): string | null {
+  const val = obj[field];
+  if (!isValidTimestampInput(val, options)) {
+    return `Invalid backup file structure: ${label}.${field} is not a valid date or timestamp.`;
+  }
+  return null;
+}
+
+function checkOptionalStringArray(
+  obj: Record<string, unknown>,
+  field: string,
+  label: string,
+  requireNonEmpty: boolean
+): string | null {
+  const val = obj[field];
+  if (val === undefined) return null;
+  if (!Array.isArray(val)) {
+    return `Invalid backup file structure: ${label}.${field} must be an array.`;
+  }
+  for (let i = 0; i < val.length; i++) {
+    const item = val[i];
+    if (typeof item !== 'string' || (requireNonEmpty && item.trim().length === 0)) {
+      return `Invalid backup file structure: ${label}.${field}[${i}] must be a ${requireNonEmpty ? 'non-empty ' : ''}string.`;
+    }
+  }
+  return null;
+}
+
+function checkOptionalArray(
+  obj: Record<string, unknown>,
+  field: string,
+  label: string
+): string | null {
+  const val = obj[field];
+  if (val !== undefined && !Array.isArray(val)) {
+    return `Invalid backup file structure: ${label}.${field} must be an array.`;
+  }
+  return null;
+}
+
+/**
+ * Pure, deterministic, non-throwing preflight validator executed before backup normalization.
+ * Preserves existing R-01 practiceRecords.status normalization policy (Option A) and
+ * 0.2B.2B-G01 numeric clamping behavior while strictly rejecting structural, ID, enum,
+ * date/timestamp, string-type, prototype-key, nested-array, and broken-reference defects.
+ */
+export function validateBackupBeforeNormalize(
+  raw: unknown
+): { ok: true } | { ok: false; error: string } {
+  try {
+    if (!isPlainObject(raw)) {
+      return { ok: false, error: 'Invalid backup file structure: root must be a JSON object.' };
+    }
+
+    const unsafeErr = findDangerousKeyOrCycle(raw, 'root', new WeakSet<object>());
+    if (unsafeErr) {
+      return { ok: false, error: unsafeErr };
+    }
+
+    if (raw.schemaVersion !== undefined) {
+      if (
+        typeof raw.schemaVersion !== 'number' ||
+        !Number.isFinite(raw.schemaVersion) ||
+        !Number.isInteger(raw.schemaVersion) ||
+        raw.schemaVersion !== 1
+      ) {
+        return {
+          ok: false,
+          error: 'Invalid backup file structure: unsupported schemaVersion (expected 1).',
+        };
+      }
+    }
+
+    if (!isPlainObject(raw.profile)) {
+      return { ok: false, error: 'Invalid backup file structure: missing profile.' };
+    }
+    const profile = raw.profile;
+
+    for (const field of [
+      'displayName',
+      'educationLevel',
+      'board',
+      'country',
+      'timezone',
+      'activePlannerId',
+    ]) {
+      const err = checkOptionalString(profile, field, 'profile');
+      if (err) return { ok: false, error: err };
+    }
+    const profLangErr = checkOptionalEnum(
+      profile,
+      'preferredLanguage',
+      ALLOWED_PREFERRED_LANGUAGES,
+      'profile'
+    );
+    if (profLangErr) return { ok: false, error: profLangErr };
+    const profThemeErr = checkOptionalEnum(profile, 'theme', ALLOWED_THEMES, 'profile');
+    if (profThemeErr) return { ok: false, error: profThemeErr };
+
+    for (const field of ['preferredStudyDays', 'defaultBreakDays', 'revisionIntervals']) {
+      const err = checkOptionalArray(profile, field, 'profile');
+      if (err) return { ok: false, error: err };
+    }
+    if (profile.chapterWeights !== undefined && !isPlainObject(profile.chapterWeights)) {
+      return { ok: false, error: 'Invalid backup file structure: profile.chapterWeights must be an object.' };
+    }
+    if (profile.notificationPrefs !== undefined) {
+      if (!isPlainObject(profile.notificationPrefs)) {
+        return {
+          ok: false,
+          error: 'Invalid backup file structure: profile.notificationPrefs must be an object.',
+        };
+      }
+      for (const field of ['dailyReminderTime', 'quietHoursStart', 'quietHoursEnd']) {
+        const err = checkOptionalString(profile.notificationPrefs, field, 'profile.notificationPrefs');
+        if (err) return { ok: false, error: err };
+      }
+    }
+    for (const field of ['createdAt', 'updatedAt']) {
+      const err = checkOptionalTimestamp(profile, field, 'profile', {
+        allowEmpty: true,
+        allowNull: true,
+      });
+      if (err) return { ok: false, error: err };
+    }
+
+    if (!Array.isArray(raw.planners) || raw.planners.length === 0) {
+      return { ok: false, error: 'Invalid backup file structure: missing planners.' };
+    }
+
+    const otherCollections: Array<Exclude<SubcollectionName, 'planners'>> = [
+      'examProfiles',
+      'subjects',
+      'chapters',
+      'lectures',
+      'tasks',
+      'dailyPlans',
+      'practiceRecords',
+      'tests',
+      'revisionRecords',
+      'taskHistory',
+      'customExamNotices',
+    ];
+
+    for (const field of otherCollections) {
+      const val = raw[field];
+      if (val !== undefined && !Array.isArray(val)) {
+        return { ok: false, error: `Invalid backup file structure: "${field}" must be an array.` };
+      }
+    }
+
+    const getList = (col: SubcollectionName): unknown[] => {
+      const val = raw[col];
+      return Array.isArray(val) ? val : [];
+    };
+
+    // Pass 1: Validate plain objects, non-empty string IDs, and per-collection post-sanitizeId uniqueness.
+    const plannerIds = new Set<string>();
+    const examProfilePlannerById = new Map<string, string>();
+    const subjectPlannerById = new Map<string, string>();
+    const chapterInfoById = new Map<string, { plannerId: string; subjectId: string }>();
+    const lecturePlannerById = new Map<string, string>();
+
+    for (const col of SUBCOLLECTIONS) {
+      const list = getList(col);
+      const seenIds = new Set<string>();
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!isPlainObject(item)) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${col}[${i}] must be a JSON object.`,
+          };
+        }
+        if (!isNonEmptyTrimmedString(item.id)) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${col}[${i}] missing valid non-empty string id.`,
+          };
+        }
+        const sanitizedId = sanitizeId(item.id);
+        if (seenIds.has(sanitizedId)) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: duplicate id "${sanitizedId}" in "${col}".`,
+          };
+        }
+        seenIds.add(sanitizedId);
+
+        if (col === 'planners') {
+          plannerIds.add(sanitizedId);
+        } else if (col !== 'taskHistory' && col !== 'customExamNotices') {
+          if (!isNonEmptyTrimmedString(item.plannerId)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${col}[${i}].plannerId must be a non-empty string.`,
+            };
+          }
+          const sanitizedPlannerId = sanitizeId(item.plannerId);
+          if (!plannerIds.has(sanitizedPlannerId)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${col}[${i}].plannerId "${item.plannerId}" does not reference an existing planner.`,
+            };
+          }
+          if (col === 'examProfiles') {
+            examProfilePlannerById.set(sanitizedId, sanitizedPlannerId);
+          } else if (col === 'subjects') {
+            subjectPlannerById.set(sanitizedId, sanitizedPlannerId);
+          } else if (col === 'chapters') {
+            if (!isNonEmptyTrimmedString(item.subjectId)) {
+              return {
+                ok: false,
+                error: `Invalid backup file structure: chapters[${i}].subjectId must be a non-empty string.`,
+              };
+            }
+            chapterInfoById.set(sanitizedId, {
+              plannerId: sanitizedPlannerId,
+              subjectId: sanitizeId(item.subjectId),
+            });
+          } else if (col === 'lectures') {
+            lecturePlannerById.set(sanitizedId, sanitizedPlannerId);
+          }
+        }
+      }
+    }
+
+    // Pass 2: Validate fields, enums, dates/timestamps, nested structures, and cross-collection references.
+    const planners = getList('planners') as Record<string, unknown>[];
+    for (let i = 0; i < planners.length; i++) {
+      const p = planners[i];
+      const label = `planners[${i}]`;
+      for (const field of ['name', 'description']) {
+        const err = checkOptionalString(p, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const statusErr = checkOptionalEnum(p, 'status', ALLOWED_PLANNER_STATUSES, label);
+      if (statusErr) return { ok: false, error: statusErr };
+      const modeErr = checkOptionalEnum(p, 'schedulingMode', ALLOWED_SCHEDULING_MODES, label);
+      if (modeErr) return { ok: false, error: modeErr };
+      const studyDaysErr = checkOptionalArray(p, 'studyDays', label);
+      if (studyDaysErr) return { ok: false, error: studyDaysErr };
+      if (p.holidays !== undefined) {
+        if (!Array.isArray(p.holidays)) {
+          return { ok: false, error: `Invalid backup file structure: ${label}.holidays must be an array.` };
+        }
+        for (let j = 0; j < p.holidays.length; j++) {
+          const h = p.holidays[j];
+          if (typeof h !== 'string' || !isValidDateOnlyString(h)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.holidays[${j}] must be a valid YYYY-MM-DD date.`,
+            };
+          }
+        }
+      }
+      for (const field of ['lastGeneratedAt', 'createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(p, field, label, { allowEmpty: true, allowNull: true });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const examProfiles = getList('examProfiles') as Record<string, unknown>[];
+    for (let i = 0; i < examProfiles.length; i++) {
+      const e = examProfiles[i];
+      const label = `examProfiles[${i}]`;
+      for (const field of ['name', 'examType', 'targetScore']) {
+        const err = checkOptionalString(e, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const catErr = checkOptionalEnum(e, 'category', ALLOWED_EXAM_CATEGORIES, label);
+      if (catErr) return { ok: false, error: catErr };
+      const prioErr = checkOptionalEnum(e, 'priority', ALLOWED_EXAM_PRIORITIES, label);
+      if (prioErr) return { ok: false, error: prioErr };
+      const statusErr = checkOptionalEnum(e, 'status', ALLOWED_EXAM_STATUSES, label);
+      if (statusErr) return { ok: false, error: statusErr };
+      const targetDateErr = checkOptionalTimestamp(e, 'targetDate', label, {
+        allowEmpty: false,
+        allowNull: false,
+      });
+      if (targetDateErr) return { ok: false, error: targetDateErr };
+      for (const field of ['createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(e, field, label, { allowEmpty: true, allowNull: true });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const subjects = getList('subjects') as Record<string, unknown>[];
+    for (let i = 0; i < subjects.length; i++) {
+      const s = subjects[i];
+      const label = `subjects[${i}]`;
+      const sPlannerId = sanitizeId(s.plannerId as string);
+      for (const field of ['name', 'category', 'color', 'notes']) {
+        const err = checkOptionalString(s, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const prioErr = checkOptionalEnum(s, 'priority', ALLOWED_PRIORITIES, label);
+      if (prioErr) return { ok: false, error: prioErr };
+      const epArrErr = checkOptionalStringArray(s, 'examProfileIds', label, true);
+      if (epArrErr) return { ok: false, error: epArrErr };
+      if (Array.isArray(s.examProfileIds)) {
+        for (let j = 0; j < s.examProfileIds.length; j++) {
+          const epId = s.examProfileIds[j] as string;
+          const targetPlanner = examProfilePlannerById.get(sanitizeId(epId));
+          if (!targetPlanner) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.examProfileIds[${j}] "${epId}" does not reference an existing examProfile.`,
+            };
+          }
+          if (targetPlanner !== sPlannerId) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.examProfileIds[${j}] "${epId}" belongs to a different planner.`,
+            };
+          }
+        }
+      }
+      for (const field of ['targetCompletionDate', 'createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(s, field, label, { allowEmpty: true, allowNull: true });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const chapters = getList('chapters') as Record<string, unknown>[];
+    for (let i = 0; i < chapters.length; i++) {
+      const c = chapters[i];
+      const label = `chapters[${i}]`;
+      const cId = sanitizeId(c.id as string);
+      const cPlannerId = sanitizeId(c.plannerId as string);
+      const cSubjectId = sanitizeId(c.subjectId as string);
+      const subjectPlanner = subjectPlannerById.get(cSubjectId);
+      if (!subjectPlanner) {
+        return {
+          ok: false,
+          error: `Invalid backup file structure: ${label}.subjectId "${c.subjectId}" does not reference an existing subject.`,
+        };
+      }
+      if (subjectPlanner !== cPlannerId) {
+        return {
+          ok: false,
+          error: `Invalid backup file structure: ${label}.subjectId "${c.subjectId}" belongs to a different planner.`,
+        };
+      }
+      const titleErr = checkOptionalString(c, 'title', label);
+      if (titleErr) return { ok: false, error: titleErr };
+      const statusErr = checkOptionalEnum(c, 'status', ALLOWED_CHAPTER_STATUSES, label);
+      if (statusErr) return { ok: false, error: statusErr };
+      const diffErr = checkOptionalEnum(c, 'difficulty', ALLOWED_DIFFICULTIES, label);
+      if (diffErr) return { ok: false, error: diffErr };
+      const prioErr = checkOptionalEnum(c, 'priority', ALLOWED_PRIORITIES, label);
+      if (prioErr) return { ok: false, error: prioErr };
+
+      if (c.progress !== undefined && !isPlainObject(c.progress)) {
+        return { ok: false, error: `Invalid backup file structure: ${label}.progress must be an object.` };
+      }
+      if (c.applicableComponents !== undefined && !isPlainObject(c.applicableComponents)) {
+        return {
+          ok: false,
+          error: `Invalid backup file structure: ${label}.applicableComponents must be an object.`,
+        };
+      }
+
+      const prereqErr = checkOptionalStringArray(c, 'prerequisiteIds', label, true);
+      if (prereqErr) return { ok: false, error: prereqErr };
+      if (Array.isArray(c.prerequisiteIds)) {
+        for (let j = 0; j < c.prerequisiteIds.length; j++) {
+          const preId = c.prerequisiteIds[j] as string;
+          const sanitizedPre = sanitizeId(preId);
+          if (sanitizedPre === cId) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.prerequisiteIds[${j}] cannot reference itself.`,
+            };
+          }
+          const preInfo = chapterInfoById.get(sanitizedPre);
+          if (!preInfo) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.prerequisiteIds[${j}] "${preId}" does not reference an existing chapter.`,
+            };
+          }
+          if (preInfo.plannerId !== cPlannerId) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.prerequisiteIds[${j}] "${preId}" belongs to a different planner.`,
+            };
+          }
+        }
+      }
+
+      if (c.subtopics !== undefined) {
+        if (!Array.isArray(c.subtopics)) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.subtopics must be an array.`,
+          };
+        }
+        if (c.subtopics.length > MAX_CHAPTER_SUBTOPICS) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.subtopics exceeds maximum length of ${MAX_CHAPTER_SUBTOPICS}.`,
+          };
+        }
+        const seenSubtopicIds = new Set<string>();
+        for (let j = 0; j < c.subtopics.length; j++) {
+          const st = c.subtopics[j];
+          if (!isPlainObject(st)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.subtopics[${j}] must be an object.`,
+            };
+          }
+          if (!isNonEmptyTrimmedString(st.id)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.subtopics[${j}].id must be a non-empty string.`,
+            };
+          }
+          const stKey = st.id.trim();
+          if (seenSubtopicIds.has(stKey)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: duplicate subtopic id "${stKey}" in ${label}.`,
+            };
+          }
+          seenSubtopicIds.add(stKey);
+          if (typeof st.title !== 'string') {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.subtopics[${j}].title must be a string.`,
+            };
+          }
+          if (typeof st.completed !== 'boolean') {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.subtopics[${j}].completed must be a boolean.`,
+            };
+          }
+        }
+      }
+
+      for (const field of ['createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(c, field, label, { allowEmpty: true, allowNull: true });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    // Lectures, practiceRecords, and revisionRecords require subjectId/chapterId to exist;
+    // foreign-planner targets in another existing planner are tolerated per Task 0.2B.7B.
+    const checkLegacyTolerantSubjectAndChapter = (
+      rec: Record<string, unknown>,
+      label: string
+    ): string | null => {
+      if (!isNonEmptyTrimmedString(rec.subjectId)) {
+        return `Invalid backup file structure: ${label}.subjectId must be a non-empty string.`;
+      }
+      if (!subjectPlannerById.has(sanitizeId(rec.subjectId))) {
+        return `Invalid backup file structure: ${label}.subjectId "${rec.subjectId}" does not reference an existing subject.`;
+      }
+      if (!isNonEmptyTrimmedString(rec.chapterId)) {
+        return `Invalid backup file structure: ${label}.chapterId must be a non-empty string.`;
+      }
+      if (!chapterInfoById.has(sanitizeId(rec.chapterId))) {
+        return `Invalid backup file structure: ${label}.chapterId "${rec.chapterId}" does not reference an existing chapter.`;
+      }
+      return null;
+    };
+
+    const lectures = getList('lectures') as Record<string, unknown>[];
+    for (let i = 0; i < lectures.length; i++) {
+      const l = lectures[i];
+      const label = `lectures[${i}]`;
+      const refErr = checkLegacyTolerantSubjectAndChapter(l, label);
+      if (refErr) return { ok: false, error: refErr };
+      for (const field of ['title', 'teacherName', 'url']) {
+        const err = checkOptionalString(l, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const prioErr = checkOptionalEnum(l, 'priority', ALLOWED_PRIORITIES, label);
+      if (prioErr) return { ok: false, error: prioErr };
+      const statusErr = checkOptionalEnum(l, 'status', ALLOWED_LECTURE_STATUSES, label);
+      if (statusErr) return { ok: false, error: statusErr };
+      for (const field of ['scheduledDate', 'createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(l, field, label, { allowEmpty: true, allowNull: true });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const tasks = getList('tasks') as Record<string, unknown>[];
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      const label = `tasks[${i}]`;
+      const tPlannerId = sanitizeId(t.plannerId as string);
+      for (const field of ['title', 'skipReason']) {
+        const err = checkOptionalString(t, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const typeErr = checkOptionalEnum(t, 'taskType', ALLOWED_TASK_TYPES, label);
+      if (typeErr) return { ok: false, error: typeErr };
+      const prioErr = checkOptionalEnum(t, 'priority', ALLOWED_TASK_PRIORITIES, label);
+      if (prioErr) return { ok: false, error: prioErr };
+      const statusErr = checkOptionalEnum(t, 'status', ALLOWED_TASK_STATUSES, label);
+      if (statusErr) return { ok: false, error: statusErr };
+
+      for (const optRef of [
+        { field: 'subjectId', lookup: (id: string) => subjectPlannerById.get(id) },
+        { field: 'chapterId', lookup: (id: string) => chapterInfoById.get(id)?.plannerId },
+        { field: 'lectureId', lookup: (id: string) => lecturePlannerById.get(id) },
+      ]) {
+        const refVal = t[optRef.field];
+        if (refVal === undefined || refVal === null || refVal === '') continue;
+        if (typeof refVal !== 'string' || refVal.trim().length === 0) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.${optRef.field} must be a valid string reference.`,
+          };
+        }
+        const targetPlanner = optRef.lookup(sanitizeId(refVal));
+        if (!targetPlanner) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.${optRef.field} "${refVal}" does not reference an existing record.`,
+          };
+        }
+        if (targetPlanner !== tPlannerId) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.${optRef.field} "${refVal}" belongs to a different planner.`,
+          };
+        }
+      }
+
+      for (const field of ['date', 'originalDate']) {
+        const err = checkOptionalTimestamp(t, field, label, {
+          allowEmpty: false,
+          allowNull: false,
+        });
+        if (err) return { ok: false, error: err };
+      }
+      for (const field of ['createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(t, field, label, { allowEmpty: true, allowNull: true });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const dailyPlans = getList('dailyPlans') as Record<string, unknown>[];
+    for (let i = 0; i < dailyPlans.length; i++) {
+      const dp = dailyPlans[i];
+      const label = `dailyPlans[${i}]`;
+      const dateErr = checkOptionalTimestamp(dp, 'date', label, {
+        allowEmpty: false,
+        allowNull: false,
+      });
+      if (dateErr) return { ok: false, error: dateErr };
+      const taskIdsErr = checkOptionalStringArray(dp, 'taskIds', label, true);
+      if (taskIdsErr) return { ok: false, error: taskIdsErr };
+      const removedErr = checkOptionalStringArray(dp, 'removedTaskIds', label, true);
+      if (removedErr) return { ok: false, error: removedErr };
+      if (Array.isArray(dp.removedTaskIds)) {
+        const dedupedRemoved = dedupeStringList(dp.removedTaskIds);
+        if (dedupedRemoved.length > MAX_DAILY_PLAN_REMOVED_TASK_IDS) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.removedTaskIds has ${dedupedRemoved.length} unique entries, exceeding maximum of ${MAX_DAILY_PLAN_REMOVED_TASK_IDS}.`,
+          };
+        }
+      }
+      for (const field of ['createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(dp, field, label, { allowEmpty: true, allowNull: true });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const practiceRecords = getList('practiceRecords') as Record<string, unknown>[];
+    for (let i = 0; i < practiceRecords.length; i++) {
+      const pr = practiceRecords[i];
+      const label = `practiceRecords[${i}]`;
+      const refErr = checkLegacyTolerantSubjectAndChapter(pr, label);
+      if (refErr) return { ok: false, error: refErr };
+      for (const field of ['title', 'resourceLink']) {
+        const err = checkOptionalString(pr, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const typeErr = checkOptionalEnum(pr, 'practiceType', ALLOWED_PRACTICE_TYPES, label);
+      if (typeErr) return { ok: false, error: typeErr };
+      const diffErr = checkOptionalEnum(pr, 'difficulty', ALLOWED_DIFFICULTIES, label);
+      if (diffErr) return { ok: false, error: diffErr };
+      // Note: practiceRecords.status is intentionally NOT rejected here per Owner Decision A
+      // (preserves R-01 normalization: 'completed' stays 'completed', every other status -> 'pending').
+      for (const field of ['completionDate', 'createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(pr, field, label, { allowEmpty: true, allowNull: true });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const tests = getList('tests') as Record<string, unknown>[];
+    for (let i = 0; i < tests.length; i++) {
+      const testRec = tests[i];
+      const label = `tests[${i}]`;
+      const testPlannerId = sanitizeId(testRec.plannerId as string);
+      for (const field of ['title', 'analysisNotes']) {
+        const err = checkOptionalString(testRec, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const statusErr = checkOptionalEnum(testRec, 'status', ALLOWED_TEST_STATUSES, label);
+      if (statusErr) return { ok: false, error: statusErr };
+
+      const epRef = testRec.examProfileId;
+      if (epRef !== undefined && epRef !== null && epRef !== '') {
+        if (typeof epRef !== 'string' || epRef.trim().length === 0) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.examProfileId must be a valid string reference.`,
+          };
+        }
+        const epPlanner = examProfilePlannerById.get(sanitizeId(epRef));
+        if (!epPlanner) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.examProfileId "${epRef}" does not reference an existing examProfile.`,
+          };
+        }
+        if (epPlanner !== testPlannerId) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.examProfileId "${epRef}" belongs to a different planner.`,
+          };
+        }
+      }
+
+      const subIdsErr = checkOptionalStringArray(testRec, 'subjectIds', label, true);
+      if (subIdsErr) return { ok: false, error: subIdsErr };
+      if (Array.isArray(testRec.subjectIds)) {
+        for (let j = 0; j < testRec.subjectIds.length; j++) {
+          const sid = testRec.subjectIds[j] as string;
+          const subPlanner = subjectPlannerById.get(sanitizeId(sid));
+          if (!subPlanner) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.subjectIds[${j}] "${sid}" does not reference an existing subject.`,
+            };
+          }
+          if (subPlanner !== testPlannerId) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.subjectIds[${j}] "${sid}" belongs to a different planner.`,
+            };
+          }
+        }
+      }
+
+      const chIdsErr = checkOptionalStringArray(testRec, 'chapterIds', label, true);
+      if (chIdsErr) return { ok: false, error: chIdsErr };
+      if (Array.isArray(testRec.chapterIds)) {
+        for (let j = 0; j < testRec.chapterIds.length; j++) {
+          const cid = testRec.chapterIds[j] as string;
+          const chInfo = chapterInfoById.get(sanitizeId(cid));
+          if (!chInfo) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.chapterIds[${j}] "${cid}" does not reference an existing chapter.`,
+            };
+          }
+          if (chInfo.plannerId !== testPlannerId) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.chapterIds[${j}] "${cid}" belongs to a different planner.`,
+            };
+          }
+        }
+      }
+
+      if (testRec.auditHistory !== undefined) {
+        if (!Array.isArray(testRec.auditHistory)) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.auditHistory must be an array.`,
+          };
+        }
+        if (testRec.auditHistory.length > MAX_TEST_AUDIT_HISTORY) {
+          return {
+            ok: false,
+            error: `Invalid backup file structure: ${label}.auditHistory exceeds maximum length of ${MAX_TEST_AUDIT_HISTORY}.`,
+          };
+        }
+        const seenAuditIds = new Set<string>();
+        for (let j = 0; j < testRec.auditHistory.length; j++) {
+          const entry = testRec.auditHistory[j];
+          if (!isPlainObject(entry)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.auditHistory[${j}] must be an object.`,
+            };
+          }
+          if (!isNonEmptyTrimmedString(entry.id)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.auditHistory[${j}].id must be a non-empty string.`,
+            };
+          }
+          const aKey = entry.id.trim();
+          if (seenAuditIds.has(aKey)) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: duplicate auditHistory id "${aKey}" in ${label}.`,
+            };
+          }
+          seenAuditIds.add(aKey);
+          if (
+            entry.editedAt === undefined ||
+            entry.editedAt === null ||
+            !isValidTimestampInput(entry.editedAt, { allowEmpty: false, allowNull: false })
+          ) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.auditHistory[${j}].editedAt must be a valid timestamp.`,
+            };
+          }
+          if (typeof entry.summary !== 'string') {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.auditHistory[${j}].summary must be a string.`,
+            };
+          }
+          if (
+            entry.previousMarks !== undefined &&
+            (typeof entry.previousMarks !== 'number' || !Number.isFinite(entry.previousMarks))
+          ) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.auditHistory[${j}].previousMarks must be a finite number.`,
+            };
+          }
+          if (
+            entry.newMarks !== undefined &&
+            (typeof entry.newMarks !== 'number' || !Number.isFinite(entry.newMarks))
+          ) {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.auditHistory[${j}].newMarks must be a finite number.`,
+            };
+          }
+          if (entry.previousNotes !== undefined && typeof entry.previousNotes !== 'string') {
+            return {
+              ok: false,
+              error: `Invalid backup file structure: ${label}.auditHistory[${j}].previousNotes must be a string.`,
+            };
+          }
+        }
+      }
+
+      const testDateErr = checkOptionalTimestamp(testRec, 'testDate', label, {
+        allowEmpty: false,
+        allowNull: false,
+      });
+      if (testDateErr) return { ok: false, error: testDateErr };
+      for (const field of ['retestDate', 'createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(testRec, field, label, {
+          allowEmpty: true,
+          allowNull: true,
+        });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const revisionRecords = getList('revisionRecords') as Record<string, unknown>[];
+    for (let i = 0; i < revisionRecords.length; i++) {
+      const rev = revisionRecords[i];
+      const label = `revisionRecords[${i}]`;
+      const refErr = checkLegacyTolerantSubjectAndChapter(rev, label);
+      if (refErr) return { ok: false, error: refErr };
+      for (const field of ['topicTitle', 'notes']) {
+        const err = checkOptionalString(rev, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const statusErr = checkOptionalEnum(rev, 'status', ALLOWED_REVISION_STATUSES, label);
+      if (statusErr) return { ok: false, error: statusErr };
+      const dueDateErr = checkOptionalTimestamp(rev, 'dueDate', label, {
+        allowEmpty: false,
+        allowNull: false,
+      });
+      if (dueDateErr) return { ok: false, error: dueDateErr };
+      for (const field of ['completedDate', 'createdAt', 'updatedAt']) {
+        const err = checkOptionalTimestamp(rev, field, label, {
+          allowEmpty: true,
+          allowNull: true,
+        });
+        if (err) return { ok: false, error: err };
+      }
+    }
+
+    const taskHistory = getList('taskHistory') as Record<string, unknown>[];
+    for (let i = 0; i < taskHistory.length; i++) {
+      const h = taskHistory[i];
+      const label = `taskHistory[${i}]`;
+      if (!isNonEmptyTrimmedString(h.plannerId)) {
+        return {
+          ok: false,
+          error: `Invalid backup file structure: ${label}.plannerId must be a non-empty string.`,
+        };
+      }
+      if (!isNonEmptyTrimmedString(h.taskId)) {
+        return {
+          ok: false,
+          error: `Invalid backup file structure: ${label}.taskId must be a non-empty string.`,
+        };
+      }
+      for (const field of ['taskTitle', 'reason']) {
+        const err = checkOptionalString(h, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const actionErr = checkOptionalEnum(h, 'action', ALLOWED_TASK_HISTORY_ACTIONS, label);
+      if (actionErr) return { ok: false, error: actionErr };
+      const fromErr = checkOptionalEnum(h, 'fromStatus', ALLOWED_TASK_STATUSES, label);
+      if (fromErr) return { ok: false, error: fromErr };
+      const toErr = checkOptionalEnum(h, 'toStatus', ALLOWED_TASK_STATUSES, label);
+      if (toErr) return { ok: false, error: toErr };
+      const tsErr = checkOptionalTimestamp(h, 'timestamp', label, {
+        allowEmpty: false,
+        allowNull: false,
+      });
+      if (tsErr) return { ok: false, error: tsErr };
+      const createdErr = checkOptionalTimestamp(h, 'createdAt', label, {
+        allowEmpty: true,
+        allowNull: true,
+      });
+      if (createdErr) return { ok: false, error: createdErr };
+    }
+
+    const customExamNotices = getList('customExamNotices') as Record<string, unknown>[];
+    for (let i = 0; i < customExamNotices.length; i++) {
+      const n = customExamNotices[i];
+      const label = `customExamNotices[${i}]`;
+      for (const field of ['title', 'examName', 'source', 'sourceUrl', 'summary']) {
+        const err = checkOptionalString(n, field, label);
+        if (err) return { ok: false, error: err };
+      }
+      const catErr = checkOptionalEnum(n, 'category', ALLOWED_EXAM_NOTICE_CATEGORIES, label);
+      if (catErr) return { ok: false, error: catErr };
+      for (const field of ['publicationDate', 'lastVerifiedDate']) {
+        const err = checkOptionalTimestamp(n, field, label, {
+          allowEmpty: false,
+          allowNull: false,
+        });
+        if (err) return { ok: false, error: err };
+      }
+      const createdErr = checkOptionalTimestamp(n, 'createdAt', label, {
+        allowEmpty: true,
+        allowNull: true,
+      });
+      if (createdErr) return { ok: false, error: createdErr };
+    }
+
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? `Invalid backup file structure: ${err.message}`
+          : 'Invalid backup file structure.',
+    };
+  }
+}
+
 export function validateAndNormalizeImportedWorkspace(
   raw: unknown,
   targetUid: string
 ): { ok: true; workspace: StudyWorkspaceState } | { ok: false; error: string } {
-  if (!isPlainObject(raw)) {
-    return { ok: false, error: 'Invalid backup file structure: root must be a JSON object.' };
-  }
-  if (!isPlainObject(raw.profile)) {
-    return { ok: false, error: 'Invalid backup file structure: missing profile.' };
-  }
-  if (!Array.isArray(raw.planners) || raw.planners.length === 0) {
-    return { ok: false, error: 'Invalid backup file structure: missing planners.' };
+  const preflight = validateBackupBeforeNormalize(raw);
+  if (!preflight.ok) {
+    return preflight;
   }
 
-  for (const planner of raw.planners) {
-    if (!isPlainObject(planner) || typeof planner.id !== 'string' || !planner.id.trim()) {
-      return { ok: false, error: 'Invalid backup file structure: planner entry missing valid id.' };
-    }
-  }
-
-  const arrayFields: Array<Exclude<SubcollectionName, 'planners'>> = [
-    'examProfiles',
-    'subjects',
-    'chapters',
-    'lectures',
-    'tasks',
-    'dailyPlans',
-    'practiceRecords',
-    'tests',
-    'revisionRecords',
-    'taskHistory',
-    'customExamNotices',
-  ];
-
-  for (const field of arrayFields) {
-    const val = raw[field];
-    if (val !== undefined && !Array.isArray(val)) {
-      return { ok: false, error: `Invalid backup file structure: "${field}" must be an array.` };
-    }
-  }
+  const rawRecord = raw as Record<string, unknown>;
+  const rawProfile = rawRecord.profile as Record<string, unknown>;
+  const rawPlanners = rawRecord.planners as Record<string, unknown>[];
 
   const fallbackIso = new Date().toISOString();
-  const normalizedProfile = normalizeLoadedProfile(raw.profile, targetUid, fallbackIso);
-  const normalizedPlanners = raw.planners.map((p) => {
-    const rawP = p as Record<string, unknown>;
+  const normalizedProfile = normalizeLoadedProfile(rawProfile, targetUid, fallbackIso);
+  const normalizedPlanners = rawPlanners.map((rawP) => {
     const id = sanitizeId(String(rawP.id));
     return normalizeLoadedDoc('planners', id, { ...rawP, id }, targetUid, fallbackIso) as Planner;
   });
@@ -1233,34 +2361,57 @@ export function validateAndNormalizeImportedWorkspace(
     if (!Array.isArray(list)) return [];
     const out: T[] = [];
     for (let i = 0; i < list.length; i++) {
-      const item = list[i];
-      if (!isPlainObject(item)) continue;
-      const rawId = typeof item.id === 'string' && item.id.trim() ? item.id : `${col}_${i + 1}`;
-      const id = sanitizeId(rawId);
+      const item = list[i] as Record<string, unknown>;
+      const id = sanitizeId(String(item.id));
       out.push(normalizeLoadedDoc(col, id, { ...item, id }, targetUid, fallbackIso) as T);
     }
     return out;
   };
 
-  const taskHistory = normalizeArray<TaskHistoryEntry>('taskHistory', raw.taskHistory).sort((a, b) =>
-    (b.timestamp || b.createdAt || '').localeCompare(a.timestamp || a.createdAt || '')
+  const tasks = normalizeArray<StudyTask>('tasks', rawRecord.tasks);
+  const existingTaskIds = new Set(tasks.map((t) => t.id));
+
+  // Owner Decision C: prune dailyPlans.taskIds entries that do not resolve to an existing task
+  // before deduplicating/capping, preserving valid task IDs deterministically without mutating raw.
+  const rawDailyPlans = Array.isArray(rawRecord.dailyPlans) ? rawRecord.dailyPlans : [];
+  const dailyPlans: DailyPlan[] = rawDailyPlans.map((item) => {
+    const rawDp = item as Record<string, unknown>;
+    const id = sanitizeId(String(rawDp.id));
+    const prunedInputTaskIds = Array.isArray(rawDp.taskIds)
+      ? rawDp.taskIds
+          .filter((tid): tid is string => typeof tid === 'string')
+          .map((tid) => sanitizeId(tid))
+          .filter((sanitizedTid) => existingTaskIds.has(sanitizedTid))
+      : undefined;
+    const docInput: Record<string, unknown> =
+      prunedInputTaskIds !== undefined
+        ? { ...rawDp, id, taskIds: prunedInputTaskIds }
+        : { ...rawDp, id };
+    return normalizeLoadedDoc('dailyPlans', id, docInput, targetUid, fallbackIso) as DailyPlan;
+  });
+
+  const taskHistory = normalizeArray<TaskHistoryEntry>('taskHistory', rawRecord.taskHistory).sort(
+    (a, b) => (b.timestamp || b.createdAt || '').localeCompare(a.timestamp || a.createdAt || '')
   );
 
   const workspace: StudyWorkspaceState = {
-    schemaVersion: typeof raw.schemaVersion === 'number' ? raw.schemaVersion : 1,
+    schemaVersion: rawRecord.schemaVersion === 1 ? 1 : 1,
     profile: normalizedProfile,
     planners: normalizedPlanners,
-    examProfiles: normalizeArray<ExamProfile>('examProfiles', raw.examProfiles),
-    subjects: normalizeArray<Subject>('subjects', raw.subjects),
-    chapters: normalizeArray<Chapter>('chapters', raw.chapters),
-    lectures: normalizeArray<Lecture>('lectures', raw.lectures),
-    tasks: normalizeArray<StudyTask>('tasks', raw.tasks),
-    dailyPlans: normalizeArray<DailyPlan>('dailyPlans', raw.dailyPlans),
-    practiceRecords: normalizeArray<PracticeRecord>('practiceRecords', raw.practiceRecords),
-    tests: normalizeArray<TestRecord>('tests', raw.tests),
-    revisionRecords: normalizeArray<RevisionRecord>('revisionRecords', raw.revisionRecords),
+    examProfiles: normalizeArray<ExamProfile>('examProfiles', rawRecord.examProfiles),
+    subjects: normalizeArray<Subject>('subjects', rawRecord.subjects),
+    chapters: normalizeArray<Chapter>('chapters', rawRecord.chapters),
+    lectures: normalizeArray<Lecture>('lectures', rawRecord.lectures),
+    tasks,
+    dailyPlans,
+    practiceRecords: normalizeArray<PracticeRecord>('practiceRecords', rawRecord.practiceRecords),
+    tests: normalizeArray<TestRecord>('tests', rawRecord.tests),
+    revisionRecords: normalizeArray<RevisionRecord>('revisionRecords', rawRecord.revisionRecords),
     taskHistory,
-    customExamNotices: normalizeArray<ExamUpdateItem>('customExamNotices', raw.customExamNotices),
+    customExamNotices: normalizeArray<ExamUpdateItem>(
+      'customExamNotices',
+      rawRecord.customExamNotices
+    ),
   };
 
   return { ok: true, workspace };
